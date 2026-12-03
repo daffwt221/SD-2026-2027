@@ -39,6 +39,7 @@ public final class ChunkDispatcher implements AutoCloseable {
 
     private final Path selados;
     private final Catalog catalogo;
+    private final ProgressoEnvios progresso;
     private final ReplicaRegistry registry;
     private final EventosLider eventos;
     private final PubSubHub hub;
@@ -54,7 +55,10 @@ public final class ChunkDispatcher implements AutoCloseable {
     public ChunkDispatcher(Path pasta, int porto) throws IOException {
         selados = pasta.resolve("selados");
         catalogo = new Catalog(pasta.resolve("catalogo.txt"));
-        eventos = new EventosLider(pasta.resolve("eventos-lider.txt"));
+        Path ficheiroEventos = pasta.resolve("eventos-lider.txt");
+        progresso = new ProgressoEnvios(selados);
+        progresso.importarHistorico(ficheiroEventos, catalogo.snapshot());
+        eventos = new EventosLider(ficheiroEventos);
         registry = new ReplicaRegistry(eventos);
         hub = new PubSubHub(porto, pasta.resolve("replicas.txt"), registry, eventos,
                 (id, mensagem) -> {
@@ -118,6 +122,11 @@ public final class ChunkDispatcher implements AutoCloseable {
     }
 
     private void carregarChunk(String id, Path header) throws IOException {
+        ProgressoEnvios.Estado anterior = progresso.ler(id);
+        if (anterior.rondas() >= Wire.MAX_RONDAS) {
+            processados.add(id);
+            return;
+        }
         byte[] hdr = Files.readAllBytes(header);
         byte[] bin = Files.readAllBytes(selados.resolve(id + ".bin"));
         Properties metadados = new Properties();
@@ -132,6 +141,8 @@ public final class ChunkDispatcher implements AutoCloseable {
             return;
         }
         Envio envio = new Envio(id, hdr, bin);
+        envio.ronda = anterior.rondas();
+        envio.tentadas.addAll(anterior.tentadas());
         envio.tentadas.addAll(entrada.replicas());
         envios.put(id, envio);
         enviarRonda(envio);
@@ -140,11 +151,24 @@ public final class ChunkDispatcher implements AutoCloseable {
     private void enviarRonda(Envio envio) {
         int confirmadas = catalogo.copias(envio.id).size();
         int faltam = Wire.R - confirmadas;
-        eventos.registar("RONDA", envio.id + " " + ++envio.ronda);
         List<String> escolhidas = registry.reserveAndChoose(envio.id, envio.tamanho, faltam, envio.tentadas);
-        envio.prazo = System.nanoTime() + Duration.ofMillis(Wire.ACK_TIMEOUT_MS).toNanos();
+        Set<String> tentadas = new HashSet<>(envio.tentadas);
+        tentadas.addAll(escolhidas);
+        int ronda = envio.ronda + 1;
+        try {
+            // Gravar antes do STORE evita repetir a ronda mesmo que o líder pare durante o envio.
+            progresso.gravar(envio.id, new ProgressoEnvios.Estado(ronda, tentadas));
+        } catch (IOException e) {
+            escolhidas.forEach(id -> registry.libertar(id, envio.tamanho));
+            eventos.registar("ERRO", "Falha ao gravar a ronda de " + envio.id + ": " + e.getMessage());
+            return;
+        } finally {
+            envio.prazo = System.nanoTime() + Duration.ofMillis(Wire.ACK_TIMEOUT_MS).toNanos();
+        }
+        envio.ronda = ronda;
+        envio.tentadas.addAll(escolhidas);
+        eventos.registar("RONDA", envio.id + " " + ronda);
         for (String id : escolhidas) {
-            envio.tentadas.add(id);
             if (hub.publish(Wire.topicoReplica(id), envio.mensagem)) {
                 envio.pendentes.add(id);
                 eventos.registar("STORE", envio.id + " -> " + id);

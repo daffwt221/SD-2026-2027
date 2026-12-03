@@ -1,5 +1,6 @@
 package tpf;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
@@ -42,6 +43,7 @@ public final class E203Check {
         System.setProperty("tpf.suspeita.ms", "650");
         System.setProperty("tpf.morta.ms", "1200");
         System.setProperty("tpf.ack.timeout.ms", "1400");
+        System.setProperty("tpf.max.rondas", "3");
         System.setProperty("tpf.token.validade.ms", "3500");
         System.setProperty("tpf.backoff.min.ms", "100");
         System.setProperty("tpf.backoff.max.ms", "400");
@@ -60,7 +62,7 @@ public final class E203Check {
                  Replica c = new Replica("C", lider, 4_000_000)) {
                 esperar(() -> viva(lider, "A") && viva(lider, "B") && viva(lider, "C"), "3 réplicas vivas");
                 for (int i = 0; i < 50; i++) registos.acrescentar("teste", "arquivo", "Texto de ensaio " + i);
-                String primeiro = selar(selador, 50);
+                String primeiro = selar(selador, pasta, 50);
                 esperarCopias(primeiro, Set.of("A", "B", "C"));
                 verificarFicheiros(primeiro, Set.of("A", "B", "C"));
                 testarArmazenamento(primeiro);
@@ -73,7 +75,7 @@ public final class E203Check {
                     d.enviar("PUB;tpf-lider;HB;D;0;9223372036854775807");
                     esperar(() -> viva(lider, "D"), "réplica D viva para o primeiro STORE");
                     registos.acrescentar("teste", "arquivo", "Ensaio com ACK inválido");
-                    String comFalhas = selar(selador, 51);
+                    String comFalhas = selar(selador, pasta, 51);
                     exigir(d.ler().startsWith("PUB;tpf-r-D;STORE;" + comFalhas + ";"), "D recebe o STORE");
                     d.enviar("PUB;tpf-lider;ACK;D;" + comFalhas + ";" + "0".repeat(64));
                     d.enviar("PUB;tpf-lider;ACK;A;" + comFalhas + ";" + comFalhas);
@@ -95,7 +97,7 @@ public final class E203Check {
                 }
                 esperar(() -> lider.estado().contains("C · MORTA"), "C volta a morrer");
                 registos.acrescentar("teste", "arquivo", "Duas cópias");
-                String duas = selar(selador, 52);
+                String duas = selar(selador, pasta, 52);
                 esperarCopias(duas, Set.of("A", "B"));
                 exigir(entrada(duas).estado() == Catalog.Estado.DURAVEL && entrada(duas).subreplicado(),
                         "duas cópias são duráveis e subreplicadas");
@@ -103,7 +105,7 @@ public final class E203Check {
                 b.close();
                 esperar(() -> lider.estado().contains("B · MORTA"), "B morta");
                 registos.acrescentar("teste", "arquivo", "Uma cópia");
-                String uma = selar(selador, 53);
+                String uma = selar(selador, pasta, 53);
                 esperarCopias(uma, Set.of("A"));
                 exigir(entrada(uma).estado() == Catalog.Estado.SELADO && entrada(uma).subreplicado(),
                         "uma cópia permanece selada e subreplicada");
@@ -126,11 +128,71 @@ public final class E203Check {
                         esperar(() -> viva(reiniciado, "A"), "A volta a autenticar após reinício do líder");
                         exigir(reiniciado.estado().contains("DURAVEL: 3")
                                 && entrada(uma).estado() == Catalog.Estado.SELADO, "estados restaurados após reinício");
+                        registos.acrescentar("teste", "arquivo", "Chunk novo depois do reinício");
+                        esperarCopias(selar(selador, pasta, 54), Set.of("A"));
+                        exigir(rondas(pasta.resolve("eventos-lider.txt"), uma).size() == Wire.MAX_RONDAS,
+                                "o reinício não repete um envio esgotado");
                     }
                 }
             }
         }
+        testarRetomaRondas(false);
+        testarRetomaRondas(true);
         System.out.println("E2-03: autenticação, reservas, quorum, réplicas e reinício validados. Dados em " + pasta);
+    }
+
+    private static void testarRetomaRondas(boolean importarHistorico) throws Exception {
+        Path dados = Files.createTempDirectory(pasta, "retoma-");
+        Path log = dados.resolve("registos.log");
+        Path selados = dados.resolve("selados");
+        Path eventos = dados.resolve("eventos-lider.txt");
+        var chave = chaves();
+        String chunk;
+        try (SeladorChunks selador = new SeladorChunks(log, selados, dados.resolve("master.key"));
+             ChunkDispatcher lider = new ChunkDispatcher(dados, 0)) {
+            lider.iniciar();
+            url = "ws://127.0.0.1:" + lider.porto();
+            try (Prova replica = new Prova()) {
+                replica.autenticar("anterior", lider.gerarToken(), chave);
+                replica.enviar("SUB;tpf-r-anterior");
+                replica.enviar("PUB;tpf-lider;HB;anterior;0;8000000");
+                esperar(() -> viva(lider, "anterior"), "réplica da primeira ronda");
+                new RegistoLocal(log).acrescentar("teste", "arquivo", "Ronda interrompida antes do ACK");
+                chunk = selar(selador, dados, 1);
+                exigir(replica.ler().startsWith("PUB;tpf-r-anterior;STORE;" + chunk + ";"), "STORE antes do reinício");
+                esperar(() -> Files.readString(eventos).contains(";SUBREPLICADO;" + chunk + " "), "primeira ronda enviada");
+            }
+        }
+        exigir(rondas(eventos, chunk).equals(List.of(1)), "envio interrompido na primeira ronda");
+        if (importarHistorico) Files.delete(selados.resolve(chunk + ".rondas"));
+
+        try (ChunkDispatcher lider = new ChunkDispatcher(dados, 0)) {
+            lider.iniciar();
+            url = "ws://127.0.0.1:" + lider.porto();
+            try (Prova replica = new Prova()) {
+                replica.autenticar("anterior", null, chave);
+                replica.enviar("SUB;tpf-r-anterior");
+                esperar(() -> {
+                    replica.enviar("PUB;tpf-lider;HB;anterior;0;8000000");
+                    String registo = Files.readString(eventos);
+                    int ultimaRonda = registo.lastIndexOf(";RONDA;" + chunk + " " + Wire.MAX_RONDAS + "\n");
+                    return viva(lider, "anterior") && ultimaRonda >= 0
+                            && registo.indexOf(";SUBREPLICADO;" + chunk + " ", ultimaRonda) >= 0;
+                }, "rondas restantes feitas após religar a réplica anterior");
+                exigir(rondas(eventos, chunk).equals(List.of(1, 2, 3)), "rondas numeradas sem repetir após reinício");
+                long stores = Files.readAllLines(eventos).stream()
+                        .filter(linha -> linha.endsWith(";STORE;" + chunk + " -> anterior")).count();
+                exigir(stores == 1, "o líder não volta a enviar o chunk à réplica já tentada");
+            }
+        }
+    }
+
+    private static List<Integer> rondas(Path eventos, String chunk) throws IOException {
+        String marcador = ";RONDA;" + chunk + " ";
+        return Files.readAllLines(eventos).stream()
+                .filter(linha -> linha.contains(marcador))
+                .map(linha -> Integer.parseInt(linha.substring(linha.indexOf(marcador) + marcador.length())))
+                .toList();
     }
 
     private static void testarReservas() throws Exception {
@@ -265,9 +327,9 @@ public final class E203Check {
         }
     }
 
-    private static String selar(SeladorChunks selador, long ate) throws Exception {
+    private static String selar(SeladorChunks selador, Path dados, long ate) throws Exception {
         exigir(selador.selarPendentesAgora() == 1, "um novo chunk");
-        try (var ficheiros = Files.newDirectoryStream(pasta.resolve("selados"), "*.hdr")) {
+        try (var ficheiros = Files.newDirectoryStream(dados.resolve("selados"), "*.hdr")) {
             for (Path hdr : ficheiros) {
                 if (Files.readString(hdr).lines().anyMatch(linha -> linha.equals("lsnAte=" + ate)))
                     return hdr.getFileName().toString().substring(0, 64);
