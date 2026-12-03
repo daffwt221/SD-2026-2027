@@ -54,7 +54,6 @@ Cada mensagem de aplicação é uma mensagem de texto UTF-8. Os campos são sepa
 | Réplica → hub, religação | `OLA;<id>` |
 | Hub → réplica | `DESAFIO;<nonceB64>` |
 | Réplica → hub | `PROVA;<id>;<assinaturaB64>` |
-| Hub → réplica, após prova válida | `AUTENTICADO;<id>` |
 | Réplica → hub | `SUB;tpf-r-<id>` e `SUB;tpf-ctl` |
 | Réplica → líder, via hub | `PUB;tpf-lider;HB;<id>;<usados>;<quota>` |
 | Réplica → líder, após autenticar | `PUB;tpf-lider;INVENTARIO;<id>;<chunkId1>,<chunkId2>,...` |
@@ -62,6 +61,8 @@ Cada mensagem de aplicação é uma mensagem de texto UTF-8. Os campos são sepa
 | Réplica → líder, via hub | `PUB;tpf-lider;ACK;<id>;<chunkId>;<sha256>` |
 
 O inventário vazio deixa o último campo em branco. O hub produz um nonce aleatório de 32 bytes por ligação e a réplica assina `tpf-registo|<id>|<nonceB64>` com Ed25519. O hub só aceita `SUB` e `PUB` após autenticação. O tópico dirigido é privado à réplica indicada. `tpf-ctl` é o tópico de difusão reservado para o sprint seguinte. Mensagens fora de ordem ou dirigidas a um tópico proibido geram `ERRO` e fecho WebSocket com código 1008. O token só é consumido depois da prova válida e da escrita atómica em `replicas.txt`.
+
+Depois de enviar `PROVA`, o cliente espera pelo `Pong` de um `Ping` enviado na mesma ligação WebSocket. A resposta é um frame de controlo do WebSocket. A réplica segue então com `SUB`, `INVENTARIO` e `HB`.
 
 ## Escrita e sincronização
 

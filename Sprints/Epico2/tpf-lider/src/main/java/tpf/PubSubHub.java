@@ -205,7 +205,6 @@ public final class PubSubHub extends WebSocketServer {
             }
         }
         s.estado = EstadoLigacao.AUTENTICADA;
-        conn.send("AUTENTICADO;" + s.id);
     }
 
     private void receberAutenticada(WebSocket conn, Sessao s, String mensagem) {

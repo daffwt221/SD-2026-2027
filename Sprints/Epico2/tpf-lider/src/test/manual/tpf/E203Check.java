@@ -3,6 +3,7 @@ package tpf;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -65,7 +66,9 @@ public final class E203Check {
                 testarArmazenamento(primeiro);
 
                 try (Prova d = new Prova()) {
-                    d.autenticar("D", lider.gerarToken(), chaves());
+                    KeyPair chaveD = chaves();
+                    d.iniciar("D", lider.gerarToken(), chaveD);
+                    d.enviar(d.prova("D", chaveD));
                     d.enviar("SUB;tpf-r-D");
                     d.enviar("PUB;tpf-lider;HB;D;0;9223372036854775807");
                     esperar(() -> viva(lider, "D"), "réplica D viva para o primeiro STORE");
@@ -157,7 +160,9 @@ public final class E203Check {
         try (Prova p = new Prova()) {
             p.iniciar("tutor", token, chave);
             p.enviar(p.prova("tutor", chaves()));
+            p.enviarPing();
             p.esperarFecho();
+            exigir(p.pongs.isEmpty(), "prova recusada não recebe Pong");
         }
         try (Prova p = new Prova()) {
             p.iniciar("tutor", token, chave);
@@ -176,7 +181,7 @@ public final class E203Check {
             p.iniciar("tutor", null, chave);
             provaAntiga = p.prova("tutor", chave);
             p.enviar(provaAntiga);
-            exigir(p.ler().equals("AUTENTICADO;tutor"), "religação curta");
+            p.confirmarProva();
             p.enviar("SUB;tpf-r-outra");
             p.esperarFecho();
         }
@@ -328,6 +333,7 @@ public final class E203Check {
     private static final class Prova implements WebSocket.Listener, AutoCloseable {
         private static final HttpClient CLIENTE = HttpClient.newHttpClient();
         private final LinkedBlockingQueue<String> mensagens = new LinkedBlockingQueue<>();
+        private final LinkedBlockingQueue<ByteBuffer> pongs = new LinkedBlockingQueue<>();
         private final CountDownLatch fechada = new CountDownLatch(1);
         private final StringBuilder texto = new StringBuilder();
         private final WebSocket ws;
@@ -354,7 +360,18 @@ public final class E203Check {
         void autenticar(String id, String token, KeyPair chave) throws Exception {
             iniciar(id, token, chave);
             enviar(prova(id, chave));
-            exigir(ler().equals("AUTENTICADO;" + id), "autenticação de " + id);
+            confirmarProva();
+        }
+
+        void confirmarProva() throws Exception {
+            byte[] desafio = Base64.getDecoder().decode(nonce);
+            enviarPing().get(5, TimeUnit.SECONDS);
+            exigir(ByteBuffer.wrap(desafio).equals(pongs.poll(5, TimeUnit.SECONDS)), "Pong após a prova");
+            exigir(mensagens.isEmpty(), "hub não envia mensagem de aplicação após a prova");
+        }
+
+        CompletableFuture<WebSocket> enviarPing() {
+            return ws.sendPing(ByteBuffer.wrap(Base64.getDecoder().decode(nonce)));
         }
 
         void enviar(String mensagem) throws Exception {
@@ -377,6 +394,14 @@ public final class E203Check {
                 mensagens.add(texto.toString());
                 texto.setLength(0);
             }
+            ws.request(1);
+            return null;
+        }
+
+        @Override public CompletionStage<?> onPong(WebSocket ws, ByteBuffer dados) {
+            byte[] bytes = new byte[dados.remaining()];
+            dados.get(bytes);
+            pongs.add(ByteBuffer.wrap(bytes));
             ws.request(1);
             return null;
         }

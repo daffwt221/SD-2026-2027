@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -21,6 +22,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 
 public final class ReplicaService {
     private static final long HB_MS = duracao("tpf.periodo.hb.ms", 2_000);
@@ -100,7 +102,7 @@ public final class ReplicaService {
                     token = null;
                     backoff = BACKOFF_MIN;
                 }
-                // Se o primeiro AUTENTICADO se perder, tenta OLA curto com as mesmas chaves.
+                // O hub pode ter gravado a chave antes de a ligação cair.
                 tentarRegisto = token != null && !tentarRegisto;
                 registar("RELIGAR", Long.toString(backoff));
                 Thread.sleep(backoff);
@@ -119,7 +121,7 @@ public final class ReplicaService {
         private WebSocket socket;
         private CompletableFuture<WebSocket> ultimoEnvio;
         private boolean encerrada;
-        private boolean foiDesafiada;
+        private byte[] pingDaProva;
         private boolean foiAutenticada;
 
         Ligacao(String tokenRegisto) {
@@ -151,31 +153,23 @@ public final class ReplicaService {
                 }
                 ws.request(1);
             } catch (Exception e) {
-                registar("ERRO", "Mensagem do hub inválida: " + e.getClass().getSimpleName());
-                fechar();
+                erroMensagem(e);
             }
             return null;
         }
 
         private void receber(String mensagem) throws Exception {
-            if (!foiDesafiada && mensagem.startsWith("DESAFIO;")) {
+            if (pingDaProva == null && !foiAutenticada && mensagem.startsWith("DESAFIO;")) {
                 String nonce = mensagem.substring("DESAFIO;".length());
-                if (Base64.getDecoder().decode(nonce).length != 32) throw new IOException("Desafio inválido");
+                byte[] nonceBytes = Base64.getDecoder().decode(nonce);
+                if (nonceBytes.length != 32) throw new IOException("Desafio inválido");
                 Signature assinatura = Signature.getInstance("Ed25519");
                 assinatura.initSign(chaves.getPrivate());
                 assinatura.update(("tpf-registo|" + id + "|" + nonce).getBytes(StandardCharsets.UTF_8));
+                pingDaProva = nonceBytes;
                 enviar("PROVA;" + id + ";" + b64(assinatura.sign()));
-                foiDesafiada = true;
-                return;
-            }
-            if (foiDesafiada && !foiAutenticada && mensagem.equals("AUTENTICADO;" + id)) {
-                foiAutenticada = true;
-                enviar("SUB;tpf-r-" + id);
-                enviar("SUB;tpf-ctl");
-                publicar("INVENTARIO;" + id + ";" + String.join(",", storage.inventario()));
-                heartbeat();
-                registar("LIGADO", "");
-                autenticacao.countDown();
+                // O ping segue a PROVA na mesma fila de envio WebSocket.
+                enfileirar(ws -> ws.sendPing(ByteBuffer.wrap(nonceBytes)));
                 return;
             }
             if (foiAutenticada && mensagem.startsWith("PUB;tpf-r-" + id + ";STORE;")) {
@@ -184,6 +178,31 @@ public final class ReplicaService {
             }
             if (foiAutenticada && mensagem.startsWith("PUB;tpf-ctl;")) return;
             throw new IOException("Mensagem inesperada");
+        }
+
+        @Override public synchronized CompletionStage<?> onPong(WebSocket ws, ByteBuffer dados) {
+            if (encerrada) return null;
+            try {
+                if (pingDaProva != null && dados.equals(ByteBuffer.wrap(pingDaProva))) {
+                    pingDaProva = null;
+                    foiAutenticada = true;
+                    enviar("SUB;tpf-r-" + id);
+                    enviar("SUB;tpf-ctl");
+                    publicar("INVENTARIO;" + id + ";" + String.join(",", storage.inventario()));
+                    heartbeat();
+                    registar("LIGADO", "");
+                    autenticacao.countDown();
+                }
+                ws.request(1);
+            } catch (IOException e) {
+                erroMensagem(e);
+            }
+            return null;
+        }
+
+        private void erroMensagem(Exception e) {
+            registar("ERRO", "Mensagem do hub inválida: " + e.getClass().getSimpleName());
+            fechar();
         }
 
         private void processarStore(String[] c) {
@@ -211,7 +230,11 @@ public final class ReplicaService {
         }
 
         private void enviar(String mensagem) {
-            ultimoEnvio = ultimoEnvio.thenCompose(ws -> ws.sendText(mensagem, true));
+            enfileirar(ws -> ws.sendText(mensagem, true));
+        }
+
+        private void enfileirar(Function<WebSocket, CompletableFuture<WebSocket>> envio) {
+            ultimoEnvio = ultimoEnvio.thenCompose(envio);
             ultimoEnvio.whenComplete((ws, erro) -> {
                 if (erro != null) fechar();
             });
