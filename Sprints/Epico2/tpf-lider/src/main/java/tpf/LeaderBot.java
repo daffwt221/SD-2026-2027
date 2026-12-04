@@ -2,6 +2,8 @@ package tpf;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
 import java.nio.file.Path;
 
 import net.dv8tion.jda.api.JDA;
@@ -12,6 +14,7 @@ import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import net.dv8tion.jda.api.interactions.commands.OptionMapping;
 import net.dv8tion.jda.api.requests.GatewayIntent;
+import net.dv8tion.jda.api.utils.FileUpload;
 
 public class LeaderBot extends ListenerAdapter {
 
@@ -20,11 +23,13 @@ public class LeaderBot extends ListenerAdapter {
     private static final String PAPEL_ADMIN = "admin-arquivo";
     private final RegistoLocal registoLocal;
     private final SeladorChunks selador;
+    private final ChunkDispatcher replicacao;
     private final java.util.concurrent.ExecutorService rajadas = java.util.concurrent.Executors.newSingleThreadExecutor();
 
-    public LeaderBot(RegistoLocal registoLocal, SeladorChunks selador) {
+    public LeaderBot(RegistoLocal registoLocal, SeladorChunks selador, ChunkDispatcher replicacao) {
         this.registoLocal = registoLocal;
         this.selador = selador;
+        this.replicacao = replicacao;
     }
 
     public static void main(String[] args) {
@@ -35,30 +40,43 @@ public class LeaderBot extends ListenerAdapter {
             return;
         }
 
-        try {
+        try (SeladorChunks selador = new SeladorChunks(Path.of("registos.log"),
+                     Path.of("selados"), Path.of("master.key"));
+             ChunkDispatcher replicacao = new ChunkDispatcher(Path.of("."), Wire.PORTO)) {
             RegistoLocal registo = new RegistoLocal(Path.of("registos.log"));
-            SeladorChunks selador = new SeladorChunks(Path.of("registos.log"),
-                    Path.of("selados"), Path.of("master.key"));
+            LeaderBot bot = new LeaderBot(registo, selador, replicacao);
+            replicacao.iniciar();
             selador.iniciar();
-            Runtime.getRuntime().addShutdownHook(new Thread(selador::close));
             JDA jda = JDABuilder.createDefault(token)
                     .enableIntents(GatewayIntent.MESSAGE_CONTENT)
-                    .addEventListeners(new LeaderBot(registo, selador))
+                    .addEventListeners(bot)
                     .build();
+            Thread encerrar = new Thread(() -> {
+                jda.shutdownNow();
+                bot.rajadas.shutdownNow();
+                selador.close();
+                replicacao.close();
+            }, "encerrar-lider");
+            Runtime.getRuntime().addShutdownHook(encerrar);
 
-            jda.awaitReady();
-
-            Guild guild = jda.getGuildById(GUILD_ID);
-            if (guild == null) {
-                System.err.println("Erro: servidor Discord não encontrado.");
-                jda.shutdown();
-                return;
+            try {
+                jda.awaitReady();
+                Guild guild = jda.getGuildById(GUILD_ID);
+                if (guild == null) {
+                    System.err.println("Erro: servidor Discord não encontrado.");
+                    return;
+                }
+                System.out.println("Bot ligado ao Discord.");
+                while (!jda.awaitShutdown(1, TimeUnit.DAYS)) { }
+            } finally {
+                bot.rajadas.shutdownNow();
+                jda.shutdownNow();
+                try {
+                    Runtime.getRuntime().removeShutdownHook(encerrar);
+                } catch (IllegalStateException ignored) {
+                    // A JVM já está a executar os hooks.
+                }
             }
-
-            // Os comandos são registados separadamente
-            // através da classe CommandRegistrar.
-            System.out.println("Bot ligado ao Discord.");
-
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             System.err.println("Inicialização interrompida.");
@@ -78,9 +96,7 @@ public class LeaderBot extends ListenerAdapter {
         switch (event.getName()) {
             case "registar" -> tratarRegistar(event);
 
-            case "estado" -> event.reply(
-                    "Pedido /estado recebido. Estado do arquivo ainda não implementado.")
-                    .queue();
+            case "estado" -> tratarEstado(event);
 
             case "config" -> tratarConfig(event);
             case "recuperar" -> tratarRecuperar(event);
@@ -110,8 +126,7 @@ public class LeaderBot extends ListenerAdapter {
                         event.getUser().getId(),
                         event.getChannel().getName(), texto);
                 try { selador.verificarAposRegisto(); } catch (Exception x) { System.err.println("Selagem: " + x); }
-                hook.editOriginal("Registo guardado localmente. LSN=" + lsn
-                        + ". A replicação ainda não está implementada.").queue();
+                hook.editOriginal("Registo guardado localmente. LSN=" + lsn).queue();
             } catch (IOException e) {
                 System.err.println("Erro a persistir registo: " + e.getMessage());
                 hook.editOriginal("Erro ao guardar o registo localmente.").queue();
@@ -166,27 +181,34 @@ public class LeaderBot extends ListenerAdapter {
     private void tratarReplicaToken(SlashCommandInteractionEvent event) {
         if (!autorizarAdmin(event)) return;
 
-        event.reply("/replica-token recebido. Geração de tokens ainda não implementada.")
+        event.reply("Token de uso único: `" + replicacao.gerarToken() + "`")
                 .setEphemeral(true)
                 .queue();
     }
 
     private void tratarReplicaRemover(SlashCommandInteractionEvent event) {
         if (!autorizarAdmin(event)) return;
-
         OptionMapping opcao = event.getOption("id");
         String id = opcao == null ? "" : opcao.getAsString().trim();
-
-        if (id.isBlank() || id.length() > 100) {
-            event.reply("O identificador da réplica deve ter entre 1 e 100 caracteres.")
+        if (!Wire.idReplicaValido(id)) {
+            event.reply("Usa um identificador de 1 a 100 letras ASCII, algarismos, hífens ou sublinhados.")
                     .setEphemeral(true).queue();
             return;
         }
+        event.deferReply(true).queue(hook -> replicacao.removerReplica(id).whenComplete((removida, erro) -> {
+            String resposta = erro != null ? "Erro ao revogar a réplica."
+                    : removida ? "Réplica " + id + " revogada." : "Réplica " + id + " desconhecida.";
+            hook.editOriginal(resposta).setAllowedMentions(Collections.emptyList()).queue();
+        }));
+    }
 
-        event.reply("/replica-remover recebido: id=" + id
-                + ". Remoção ainda não implementada.")
-                .setAllowedMentions(Collections.emptyList())
-                .queue();
+    private void tratarEstado(SlashCommandInteractionEvent event) {
+        String estado = replicacao.estado();
+        if (estado.length() <= 2_000) {
+            event.reply(estado).setAllowedMentions(Collections.emptyList()).queue();
+        } else {
+            event.replyFiles(FileUpload.fromData(estado.getBytes(StandardCharsets.UTF_8), "estado.txt")).queue();
+        }
     }
 
     private void tratarRajada(SlashCommandInteractionEvent event) {
@@ -263,8 +285,7 @@ public class LeaderBot extends ListenerAdapter {
                     event.getMessage().getContentRaw());
             try { selador.verificarAposRegisto(); } catch (Exception x) { System.err.println("Selagem: " + x); }
             event.getChannel().sendMessage(
-                    "Registo guardado localmente. LSN=" + lsn
-                    + ". A replicação ainda não está implementada.").queue();
+                    "Registo guardado localmente. LSN=" + lsn).queue();
         } catch (IOException e) {
             System.err.println("Erro a persistir mensagem: " + e.getMessage());
             event.getChannel().sendMessage("Erro ao guardar a mensagem.").queue();
