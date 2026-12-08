@@ -10,13 +10,15 @@ public final class ReplicaRegistry {
     public enum Estado { VIVA, SUSPEITA, MORTA }
 
     public record Situacao(String id, Estado estado, long quota, long usados, long reservados,
-                           long ultimoHeartbeat) { }
+                           long ultimoHeartbeat, long versaoManifesto, long tempoRespostaMs) { }
 
     private static final class Replica {
         final HeartbeatMonitor heartbeat = new HeartbeatMonitor();
         long quota;
         long usados;
         long reservados;
+        long versaoManifesto;
+        long tempoRespostaMs = Long.MAX_VALUE;
 
         long livre() {
             long disponivel = quota - usados;
@@ -40,14 +42,26 @@ public final class ReplicaRegistry {
     }
 
     public synchronized void onHeartbeat(String id, long usados, long quota, long agora) {
-        if (usados < 0 || quota < 0) throw new IllegalArgumentException("Ocupação ou quota inválida");
+        onHeartbeat(id, usados, quota, 0, agora);
+    }
+
+    public synchronized void onHeartbeat(String id, long usados, long quota, long versao, long agora) {
+        if (usados < 0 || quota < 0 || versao < 0) throw new IllegalArgumentException("Ocupação ou quota inválida");
         Replica replica = replicas.get(id);
         if (replica == null) return;
         Estado anterior = replica.heartbeat.estado();
+        if (replica.heartbeat.ultimoHeartbeat() == 0 || replica.quota != quota)
+            eventos.registar("QUOTA", id + ";" + quota);
+        replica.versaoManifesto = versao;
         replica.usados = usados;
         replica.quota = quota;
         replica.heartbeat.receber(agora);
         transicao(id, anterior, replica.heartbeat.estado());
+    }
+
+    public synchronized void medirResposta(String id, long millis) {
+        Replica replica = replicas.get(id);
+        if (replica != null) replica.tempoRespostaMs = millis;
     }
 
     public synchronized void atualizarEstados(long agora) {
@@ -64,7 +78,9 @@ public final class ReplicaRegistry {
                 .map(e -> new Placement.Candidate(e.getKey(), e.getValue().livre()))
                 .toList();
         List<String> escolhidas = Placement.choose(chunkId, tamanho, count, candidatos, exclude);
-        for (String id : escolhidas) replicas.get(id).reservados += tamanho;
+        if (!Boolean.getBoolean("tpf.falha1")) {
+            for (String id : escolhidas) replicas.get(id).reservados += tamanho;
+        }
         return escolhidas;
     }
 
@@ -84,7 +100,7 @@ public final class ReplicaRegistry {
         return replicas.entrySet().stream().map(e -> {
             Replica r = e.getValue();
             return new Situacao(e.getKey(), r.heartbeat.estado(), r.quota, r.usados,
-                    r.reservados, r.heartbeat.ultimoHeartbeat());
+                    r.reservados, r.heartbeat.ultimoHeartbeat(), r.versaoManifesto, r.tempoRespostaMs);
         }).sorted(Comparator.comparing(Situacao::id)).toList();
     }
 

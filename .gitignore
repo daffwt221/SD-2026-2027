@@ -22,3 +22,11 @@ master.key
 /Sprints/Epico2/tpf-lider/replicas.txt
 /Sprints/Epico2/tpf-replica/dados-*/
 /Sprints/Epico2/tpf-replica/eventos-*.txt
+
+# Estado local do E2-04
+/Sprints/Epico2/tpf-lider/desafios.txt
+/Sprints/Epico2/tpf-lider/desafios-usados.txt
+/Sprints/Epico2/tpf-lider/manifesto-versao.txt
+/Sprints/Epico2/tpf-lider/recuperacao-lacunas.txt
+/Sprints/Epico2/tpf-lider/.recuperacao-*
+/Sprints/Epico2/tpf-lider/selados-antes-recuperacao-*

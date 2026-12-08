@@ -74,18 +74,27 @@ public final class ChunkCrypto {
     }
 
     public Sealed seal(byte[] plaintext) throws GeneralSecurityException {
+        return seal(plaintext, false, false);
+    }
+
+    Sealed sealChunk(byte[] plaintext) throws GeneralSecurityException {
+        return seal(plaintext, Boolean.getBoolean("tpf.falha2"), Boolean.getBoolean("tpf.falha6"));
+    }
+
+    private Sealed seal(byte[] plaintext, boolean idEmClaro, boolean nonceFixo) throws GeneralSecurityException {
         if (plaintext == null) throw new IllegalArgumentException("Texto nulo");
         byte[] salt = new byte[32];
         byte[] nonce = new byte[12];
         RNG.nextBytes(salt);
-        RNG.nextBytes(nonce);
+        if (!nonceFixo) RNG.nextBytes(nonce);
         byte[] dek = hkdf(masterKey, salt, INFO);
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(dek, "AES"), new GCMParameterSpec(128, nonce));
             cipher.updateAAD(aad(keyVersion, salt, nonce));
             byte[] ciphertext = cipher.doFinal(addPadding(plaintext));
-            return new Sealed(sha256Hex(ciphertext), keyVersion, salt, nonce, ciphertext);
+            String id = sha256Hex(idEmClaro ? plaintext : ciphertext);
+            return new Sealed(id, keyVersion, salt, nonce, ciphertext);
         } finally {
             java.util.Arrays.fill(dek, (byte) 0);
         }

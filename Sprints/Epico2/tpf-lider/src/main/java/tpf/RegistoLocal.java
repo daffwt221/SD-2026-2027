@@ -36,6 +36,7 @@ public final class RegistoLocal {
             throw new IOException("registos.log tem uma linha incompleta; recuperação manual necessária.");
         }
         List<String> linhas = Files.readAllLines(this.ficheiro, StandardCharsets.UTF_8);
+        var lacunas = LacunasLsn.ler(this.ficheiro);
         long anterior = 0;
         for (String linha : linhas) {
             String[] campos = linha.split(";", 5);
@@ -44,7 +45,7 @@ public final class RegistoLocal {
             }
             try {
                 long atual = Long.parseLong(campos[0]);
-                if (atual != anterior + 1) throw new NumberFormatException("LSN fora de sequência");
+                if (!LacunasLsn.segue(anterior + 1, atual, lacunas)) throw new NumberFormatException("LSN fora de sequência");
                 Instant.parse(campos[1]);
                 Base64.getDecoder().decode(campos[4]);
                 anterior = atual;
