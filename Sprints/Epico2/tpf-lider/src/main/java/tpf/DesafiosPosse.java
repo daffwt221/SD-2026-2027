@@ -28,7 +28,12 @@ final class DesafiosPosse {
 
     synchronized void preparar(String chunk, byte[] cifra) throws IOException {
         List<String> linhas = ler(ficheiro);
-        if (linhas.stream().anyMatch(linha -> linha.startsWith(chunk + ";"))) return;
+        List<String> consumidos = ler(usados);
+        for (String linha : linhas) {
+            if (!linha.startsWith(chunk + ";")) continue;
+            String[] campos = linha.split(";", -1);
+            if (campos.length == 5 && !consumidos.contains(campos[3])) return;
+        }
         int comprimento = Math.min(Wire.DESAFIO_BYTES, cifra.length);
         for (int i = 0; i < Wire.DESAFIOS_POR_CHUNK; i++) {
             int inicio = aleatorio.nextInt(cifra.length - comprimento + 1);

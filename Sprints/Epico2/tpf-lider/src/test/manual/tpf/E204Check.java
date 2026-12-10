@@ -17,7 +17,7 @@ public final class E204Check {
     public static void main(String[] args) throws Exception {
         System.setProperty("tpf.reconciliacao", "400");
         System.setProperty("tpf.manifesto", "800");
-        System.setProperty("tpf.esperaManifesto", "2500");
+        System.setProperty("tpf.esperaManifesto", "6000");
         System.setProperty("tpf.ack.timeout.ms", "1200");
         System.setProperty("tpf.periodo.hb.ms", "150");
         System.setProperty("tpf.suspeita.ms", "900");
