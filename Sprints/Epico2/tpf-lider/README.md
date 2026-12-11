@@ -188,7 +188,18 @@ Os ensaios abaixo foram executados com o hub WebSocket e processos de réplica r
 | 11(d) | Transições R=3→2→3→4→3 num cenário de um chunk: 0,409 s, 0,447 s, 0,442 s e 0,369 s. Noutro cenário, E recebeu 6 de 10 chunks (60%). | Transições de R e entrada de E foram verificadas em cenários separados. |
 | 11(e) | Processo do líder terminado abruptamente no LSN 135. Cenário principal: 94 LSN duráveis recuperados, 41 nunca selados. Variante: manifesto antigo v7 em A, escolhida versão v23; 96 LSN duráveis recuperados, 39 nunca selados. Zero perdas duráveis. | Recuperação a partir de master.key e replicas.txt com réplicas em execução; sem Discord. |
 | 11(f) | 200/200 registos recuperados e log idêntico por SHA-256. Corrupção em B e troca em C rejeitadas com eventos INTEGRIDADE. Três cópias eliminadas em D repostas. Auditoria final: 40/40 cópias válidas, 10 chunks duráveis e R=4. | O controlador inicial de reparação falhou por um critério de contagem demasiado restritivo; o critério foi corrigido e compilado, e a auditoria independente passou. A nova versão do controlador ainda não foi executada de ponta a ponta. |
-| Falhas 1–6 | Flags implementadas e documentadas na tabela anterior. | A validação experimental individual das seis flags continua pendente; não há resultados suficientes para preencher as respetivas métricas. |
+| Falhas 1–6 | Seis mecanismos validados: reservas, hash da cifra, ACK prematuro, contagem de réplicas suspeitas, seleção de manifesto e nonce fixo. | Testes de comportamento específicos; não constituem seis ensaios distribuídos completos de perdas e reparações. |
+
+#### Validação das seis falhas
+
+- **Falha 1:** reserva normal impede uma segunda escolha de 80 bytes; com a flag, a segunda escolha é aceite sem reserva.
+- **Falha 2:** o ID calculado sobre o texto em claro é rejeitado na leitura por hash inválido.
+- **Falha 3:** a réplica envia ACK antes da escrita; foi interrompida durante a pausa, deixando a cópia física ausente.
+- **Falha 4:** uma réplica SUSPEITA é contada normalmente, mas excluída com a flag (3 para 2 cópias).
+- **Falha 5:** o teste normal recuperou o manifesto mais recente; com a flag, foi aceite o primeiro manifesto autenticado e perdeu-se um registo recuperável no cenário simulado.
+- **Falha 6:** o nonce passou a 12 bytes a zero; salts distintos e leitura autenticada confirmados.
+
+Os testes 1, 2, 4 e 6 foram verificações isoladas de componentes. A falha 3 utilizou processos WebSocket reais. A falha 5 foi verificada com o simulador de respostas RecoveryCheck. Não foram efetuadas medições completas de perda e reposição para cada flag.
 
 As medições com os comandos `/rajada`, `/estado` e `/recuperar` através do bot Discord permanecem por realizar. Os resultados acima não devem ser apresentados como obtidos no Discord.
 
