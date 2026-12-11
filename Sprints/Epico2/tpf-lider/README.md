@@ -176,12 +176,20 @@ Usem exclusivamente pastas de ensaio. As propriedades são lidas na JVM do líde
 
 O valor de referência para a janela de escrita antes de confirmação é cerca de 9 s, pela soma dos 5 s de selagem e dos primeiros 4 s à espera de ACK. Rondas adicionais ou falta de destinos podem alargá-la. Usem os eventos `REGISTO`, `SELADO` e `DURAVEL` para medir a janela real.
 
-| Ensaio | Métricas a registar | Resultado com Discord |
+#### Resultados medidos em localhost (sem Discord)
+
+Os ensaios abaixo foram executados com o hub WebSocket e processos de réplica reais na mesma máquina, usando pastas temporárias independentes. Não representam medições através dos comandos Discord.
+
+| Ensaio | Resultado observado em localhost | Limitações |
 | --- | --- | --- |
-| 11(a) | manifestos, intervalo recuperado, excesso removido e LSN perdidos | Por medir |
-| 11(b) | ocupação por réplica e desvio-padrão para α = 0, 1, 2 | Por medir |
-| 11(c) | início e duração da reparação, chunks reparados, excesso no regresso | Por medir |
-| 11(d) | convergência para cada R, fração de chunks recebidos por E | Por medir |
-| 11(e), variante | LSN perdidos e versão escolhida com manifesto antigo | Por medir |
-| 11(f) | alterações detetadas, momento e eventual perda | Por medir |
-| Falhas 1–6 | escritas aceites, mínimo de cópias, perdas, deteção e reposição | Por medir |
+| 11(a) | Recuperados 90 LSN duráveis; 5 LSN nunca selados não recuperados; manifesto antigo v3 ignorado perante v12; excesso de réplicas removido; zero perdas duráveis. | Recuperação ensaiada localmente, sem Discord. |
+| 11(b) | Rajadas de 400 registos a 50 ms, com α=0, 1 e 2; 5 chunks duráveis por execução. Desvio-padrão de ocupação: 1,58 pp; 0,47 pp; 1,44 pp, respetivamente. | α=1 foi o mais equilibrado nesta amostra, não sendo uma conclusão universal. |
+| 11(c) | Rajada de 300 registos a 100 ms; falhas sucessivas de A, B e C durante a escrita. Deteção e reparação totais: 1,750 s; 1,955 s; 2,186 s. Sete chunks duráveis, com R=3 no final e sem perdas duráveis. | Tempos obtidos pela condição de convergência do ensaio; não equivalem necessariamente ao instante do último ACK. |
+| 11(d) | Transições R=3→2→3→4→3 num cenário de um chunk: 0,409 s, 0,447 s, 0,442 s e 0,369 s. Noutro cenário, E recebeu 6 de 10 chunks (60%). | Transições de R e entrada de E foram verificadas em cenários separados. |
+| 11(e) | Processo do líder terminado abruptamente no LSN 135. Cenário principal: 94 LSN duráveis recuperados, 41 nunca selados. Variante: manifesto antigo v7 em A, escolhida versão v23; 96 LSN duráveis recuperados, 39 nunca selados. Zero perdas duráveis. | Recuperação a partir de master.key e replicas.txt com réplicas em execução; sem Discord. |
+| 11(f) | 200/200 registos recuperados e log idêntico por SHA-256. Corrupção em B e troca em C rejeitadas com eventos INTEGRIDADE. Três cópias eliminadas em D repostas. Auditoria final: 40/40 cópias válidas, 10 chunks duráveis e R=4. | O controlador inicial de reparação falhou por um critério de contagem demasiado restritivo; o critério foi corrigido e compilado, e a auditoria independente passou. A nova versão do controlador ainda não foi executada de ponta a ponta. |
+| Falhas 1–6 | Flags implementadas e documentadas na tabela anterior. | A validação experimental individual das seis flags continua pendente; não há resultados suficientes para preencher as respetivas métricas. |
+
+As medições com os comandos `/rajada`, `/estado` e `/recuperar` através do bot Discord permanecem por realizar. Os resultados acima não devem ser apresentados como obtidos no Discord.
+
+Os ficheiros de ensaio `E204Ensaio11a`, `E204Ensaio11b`, `E204Ensaio11cCompleto`, `E204Ensaio11d`, `E204Ensaio11e`, `E204Ensaio11eManifesto` e `E204Ensaio11f*` permitem consultar e repetir os cenários correspondentes, respeitando as limitações indicadas.
