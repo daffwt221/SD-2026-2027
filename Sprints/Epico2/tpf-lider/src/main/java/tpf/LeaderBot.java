@@ -5,6 +5,7 @@ import java.util.Collections;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 import java.nio.file.Path;
+import java.nio.file.Files;
 
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDABuilder;
@@ -26,6 +27,8 @@ public class LeaderBot extends ListenerAdapter {
     private final ChunkDispatcher replicacao;
     private final java.util.concurrent.ExecutorService rajadas = java.util.concurrent.Executors.newSingleThreadExecutor();
 
+    private final java.util.concurrent.ExecutorService leituras = java.util.concurrent.Executors.newSingleThreadExecutor();
+
     public LeaderBot(RegistoLocal registoLocal, SeladorChunks selador, ChunkDispatcher replicacao) {
         this.registoLocal = registoLocal;
         this.selador = selador;
@@ -40,48 +43,71 @@ public class LeaderBot extends ListenerAdapter {
             return;
         }
 
-        try (SeladorChunks selador = new SeladorChunks(Path.of("registos.log"),
-                     Path.of("selados"), Path.of("master.key"));
-             ChunkDispatcher replicacao = new ChunkDispatcher(Path.of("."), Wire.PORTO)) {
-            RegistoLocal registo = new RegistoLocal(Path.of("registos.log"));
-            LeaderBot bot = new LeaderBot(registo, selador, replicacao);
-            replicacao.iniciar();
-            selador.iniciar();
-            JDA jda = JDABuilder.createDefault(token)
-                    .enableIntents(GatewayIntent.MESSAGE_CONTENT)
-                    .addEventListeners(bot)
-                    .build();
-            Thread encerrar = new Thread(() -> {
-                jda.shutdownNow();
-                bot.rajadas.shutdownNow();
-                selador.close();
-                replicacao.close();
-            }, "encerrar-lider");
-            Runtime.getRuntime().addShutdownHook(encerrar);
+        Path pasta = Path.of(".");
+        Path chave = pasta.resolve("master.key");
+        Path catalogo = pasta.resolve("catalogo.txt");
+        Path log = pasta.resolve("registos.log");
+        // Um log de E2-02 ainda pode existir sem catálogo nem registo de réplicas.
+        boolean restaurar = Files.exists(chave) && Files.notExists(catalogo)
+                && (Files.exists(pasta.resolve("replicas.txt")) || Files.notExists(log));
 
-            try {
-                jda.awaitReady();
-                Guild guild = jda.getGuildById(GUILD_ID);
-                if (guild == null) {
-                    System.err.println("Erro: servidor Discord não encontrado.");
-                    return;
-                }
-                System.out.println("Bot ligado ao Discord.");
-                while (!jda.awaitShutdown(1, TimeUnit.DAYS)) { }
-            } finally {
-                bot.rajadas.shutdownNow();
-                jda.shutdownNow();
-                try {
-                    Runtime.getRuntime().removeShutdownHook(encerrar);
-                } catch (IllegalStateException ignored) {
-                    // A JVM já está a executar os hooks.
-                }
+        try (ChunkDispatcher replicacao = new ChunkDispatcher(pasta, Wire.PORTO)) {
+            replicacao.prepararManutencao();
+            replicacao.iniciarHub();
+            if (restaurar) {
+                System.out.println("À espera dos manifestos das réplicas para reconstruir o arquivo.");
+                replicacao.recuperarTudo();
+            } else if (Files.notExists(catalogo)) {
+                Files.createFile(catalogo);
+            }
+            try (SeladorChunks selador = new SeladorChunks(log, pasta.resolve("selados"), chave)) {
+                RegistoLocal registo = new RegistoLocal(log);
+                LeaderBot bot = new LeaderBot(registo, selador, replicacao);
+                replicacao.configurarSelador(selador);
+                replicacao.iniciarDistribuicao();
+                replicacao.iniciarManutencao();
+                selador.iniciar();
+                bot.ligarDiscord(token);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             System.err.println("Inicialização interrompida.");
         } catch (Exception e) {
             System.err.println("Erro ao iniciar o bot: " + e.getMessage());
+        }
+    }
+
+    private void ligarDiscord(String token) throws InterruptedException {
+        JDA jda = JDABuilder.createDefault(token)
+                .enableIntents(GatewayIntent.MESSAGE_CONTENT)
+                .addEventListeners(this)
+                .build();
+        Thread encerrar = new Thread(() -> {
+            jda.shutdownNow();
+            rajadas.shutdownNow();
+            leituras.shutdownNow();
+            selador.close();
+            replicacao.close();
+        }, "encerrar-lider");
+        Runtime.getRuntime().addShutdownHook(encerrar);
+        try {
+            jda.awaitReady();
+            Guild guild = jda.getGuildById(GUILD_ID);
+            if (guild == null) {
+                System.err.println("Erro: servidor Discord não encontrado.");
+                return;
+            }
+            System.out.println("Bot ligado ao Discord.");
+            while (!jda.awaitShutdown(1, TimeUnit.DAYS)) { }
+        } finally {
+            rajadas.shutdownNow();
+            leituras.shutdownNow();
+            jda.shutdownNow();
+            try {
+                Runtime.getRuntime().removeShutdownHook(encerrar);
+            } catch (IllegalStateException ignored) {
+                // A JVM já está a executar os hooks.
+            }
         }
     }
 
@@ -139,18 +165,20 @@ public class LeaderBot extends ListenerAdapter {
 
         OptionMapping opcao = event.getOption("n");
 
-        if (!"r".equals(event.getSubcommandName())
-                || opcao == null
-                || opcao.getAsLong() < 1) {
-
-            event.reply("Uso inválido. Indica /config r com n maior que zero.")
-                    .setEphemeral(true).queue();
+        if (!"r".equals(event.getSubcommandName()) || opcao == null) {
+            event.reply("Indica o fator de replicação com /config r.").setEphemeral(true).queue();
             return;
         }
 
-        event.reply("/config r recebido: n=" + opcao.getAsLong()
-                + ". Configuração ainda não implementada.")
-                .queue();
+        try {
+            int r = Math.toIntExact(opcao.getAsLong());
+            replicacao.configurarR(r);
+            event.reply("R atualizado para " + r + ". A reconciliação ajusta as cópias.")
+                    .setEphemeral(true).queue();
+        } catch (ArithmeticException | IllegalArgumentException e) {
+            event.reply("Fator inválido. Escolhe um valor entre " + Wire.W_MIN + " e 16777216.")
+                    .setEphemeral(true).queue();
+        }
     }
 
     private void tratarRecuperar(SlashCommandInteractionEvent event) {
@@ -172,10 +200,35 @@ public class LeaderBot extends ListenerAdapter {
             return;
         }
 
-        event.reply("/recuperar recebido: de=" + de
-                + ", ate=" + ate
-                + ". Recuperação ainda não implementada.")
-                .queue();
+        event.deferReply(true).queue(hook -> leituras.execute(() -> {
+            try {
+                var resultado = replicacao.recuperar(de, ate);
+                String resumo = "Registos: " + resultado.registos().size()
+                        + "\nRéplicas usadas: " + String.join(", ", resultado.replicasUsadas())
+                        + "\nFalhas de integridade: " + resultado.falhasIntegridade().size()
+                        + "\nIntervalos LSN em falta: " + resultado.emFalta().size();
+                StringBuilder detalhes = new StringBuilder();
+                for (String falha : resultado.falhasIntegridade()) detalhes.append("INTEGRIDADE ").append(falha).append('\n');
+                for (var intervalo : resultado.emFalta())
+                    detalhes.append("Em falta: ").append(intervalo.de()).append("–").append(intervalo.ate()).append('\n');
+                for (Registo registo : resultado.registos())
+                    detalhes.append(registo.lsn()).append(" · ").append(registo.texto()).append('\n');
+
+                if (resumo.length() + detalhes.length() + 2 <= 2_000) {
+                    hook.editOriginal(resumo + "\n\n" + detalhes)
+                            .setAllowedMentions(Collections.emptyList()).queue();
+                } else {
+                    hook.editOriginal(resumo).setAttachments(FileUpload.fromData(
+                            detalhes.toString().getBytes(StandardCharsets.UTF_8), "recuperacao.txt")).queue();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                hook.editOriginal("Leitura interrompida.").queue();
+            } catch (Exception e) {
+                hook.editOriginal("A recuperação falhou. Consulta os eventos do líder.").queue();
+                System.err.println("Recuperação parcial: " + e);
+            }
+        }));
     }
 
     private void tratarReplicaToken(SlashCommandInteractionEvent event) {

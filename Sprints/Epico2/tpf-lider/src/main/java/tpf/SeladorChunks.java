@@ -20,9 +20,11 @@ public final class SeladorChunks implements AutoCloseable {
     public static final Duration LIMITE_TEMPO = Duration.ofMillis(Wire.SELAGEM_MS);
     private final Path log, pasta, chave;
     private final ChunkCrypto crypto;
+    private final Map<Long, Long> lacunas;
     private final EventosLider eventos;
     private final ScheduledExecutorService executor;
     private long ultimoSelado;
+    private DesafiosPosse desafios;
     private long pendenteDesdeNanos = -1;
 
     public SeladorChunks(Path log, Path pasta, Path chave) throws IOException, GeneralSecurityException {
@@ -39,6 +41,7 @@ public final class SeladorChunks implements AutoCloseable {
             throw new IOException("Existem chunks selados mas a master.key desapareceu; não criar outra chave!");
         criarChaveSeFaltar();
         this.crypto = ChunkCrypto.fromFile(this.chave);
+        this.lacunas = LacunasLsn.ler(this.log);
         this.ultimoSelado = conferirExistentes();
         this.executor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "selador-chunks");
@@ -92,11 +95,13 @@ public final class SeladorChunks implements AutoCloseable {
         }
         long ultimo = 0;
         for (var e : intervalos.entrySet()) {
-            if (e.getKey() != ultimo + 1) throw new IOException("Lacuna/sobreposição nos chunks selados");
+            if (!LacunasLsn.segue(ultimo + 1, e.getKey(), lacunas)) throw new IOException("Lacuna/sobreposição nos chunks selados");
             ultimo = e.getValue();
         }
         return ultimo;
     }
+
+    synchronized void usarDesafios(DesafiosPosse desafios) { this.desafios = desafios; }
 
     public void iniciar() {
         executor.scheduleWithFixedDelay(() -> {
@@ -128,11 +133,12 @@ public final class SeladorChunks implements AutoCloseable {
         for (int i = 0; i < linhas.length - 1; i++) {
             String linha = linhas[i];
             String[] campos = linha.split(";", 2);
-            if (campos.length != 2 || Long.parseLong(campos[0]) != esperado)
+            long atual = Long.parseLong(campos[0]);
+            if (campos.length != 2 || !LacunasLsn.segue(esperado, atual, lacunas))
                 throw new IOException("LSN fora de sequência no log");
             Registo.ler(linha);
-            if (esperado > ultimoSelado) pendentes.add(linha + "\n");
-            esperado++;
+            if (atual > ultimoSelado) pendentes.add(linha + "\n");
+            esperado = atual + 1;
         }
         if (ultimoSelado > esperado - 1)
             throw new IOException("O log está atrás dos chunks selados; recuperação necessária");
@@ -177,7 +183,7 @@ public final class SeladorChunks implements AutoCloseable {
     }
 
     private String gravarChunk(long de, long ate, byte[] original) throws IOException, GeneralSecurityException {
-        Sealed sealed = crypto.seal(original);
+        Sealed sealed = crypto.sealChunk(original);
         String id = sealed.chunkId();
         Path bin = pasta.resolve(id + ".bin");
         Path hdr = pasta.resolve(id + ".hdr");
@@ -196,6 +202,7 @@ public final class SeladorChunks implements AutoCloseable {
             p.setProperty("tamanhoPlaintext", Integer.toString(original.length));
             try (var out = Files.newOutputStream(hdrTmp)) { p.store(out, "TPF chunk metadata"); }
             try (FileChannel fc = FileChannel.open(hdrTmp, StandardOpenOption.WRITE)) { fc.force(true); }
+            if (desafios != null) desafios.preparar(id, sealed.ciphertext());
             Files.move(binTmp, bin, StandardCopyOption.ATOMIC_MOVE);
             Files.move(hdrTmp, hdr, StandardCopyOption.ATOMIC_MOVE);
             return id;

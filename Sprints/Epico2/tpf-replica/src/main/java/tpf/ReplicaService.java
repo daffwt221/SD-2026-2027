@@ -28,6 +28,8 @@ public final class ReplicaService {
     private static final long HB_MS = duracao("tpf.periodo.hb.ms", 2_000);
     private static final long BACKOFF_MIN = duracao("tpf.backoff.min.ms", 1_000);
     private static final long BACKOFF_MAX = duracao("tpf.backoff.max.ms", 30_000);
+    private static final boolean ACK_ANTES_DE_GRAVAR = Boolean.getBoolean("tpf.falha.ackAntesDeGravar");
+    private static final long FALHA_ACK_PAUSA_MS = duracao("tpf.falha.ackPausa", 1_000);
     private static final int MENSAGEM_MAX = 48 * 1024 * 1024;
 
     private final String id;
@@ -172,12 +174,17 @@ public final class ReplicaService {
                 enfileirar(ws -> ws.sendPing(ByteBuffer.wrap(nonceBytes)));
                 return;
             }
-            if (foiAutenticada && mensagem.startsWith("PUB;tpf-r-" + id + ";STORE;")) {
-                processarStore(mensagem.split(";", -1));
-                return;
+            String[] pub = mensagem.split(";", 3);
+            if (!foiAutenticada || pub.length != 3 || !pub[0].equals("PUB"))
+                throw new IOException("Mensagem inesperada");
+            if (pub[1].equals("tpf-r-" + id)) {
+                processarPedido(pub[2]);
+            } else if (pub[1].equals("tpf-ctl")) {
+                if (pub[2].startsWith("MANIFESTO?;") || pub[2].startsWith("INVENTARIO?;"))
+                    processarPedido(pub[2]);
+            } else {
+                throw new IOException("Tópico inesperado");
             }
-            if (foiAutenticada && mensagem.startsWith("PUB;tpf-ctl;")) return;
-            throw new IOException("Mensagem inesperada");
         }
 
         @Override public synchronized CompletionStage<?> onPong(WebSocket ws, ByteBuffer dados) {
@@ -188,7 +195,7 @@ public final class ReplicaService {
                     foiAutenticada = true;
                     enviar("SUB;tpf-r-" + id);
                     enviar("SUB;tpf-ctl");
-                    publicar("INVENTARIO;" + id + ";" + String.join(",", storage.inventario()));
+                    enviarInventario("0");
                     heartbeat();
                     registar("LIGADO", "");
                     autenticacao.countDown();
@@ -205,24 +212,89 @@ public final class ReplicaService {
             fechar();
         }
 
-        private void processarStore(String[] c) {
+        private void processarPedido(String mensagem) throws InterruptedException {
+            String[] c = mensagem.split(";", -1);
             try {
-                if (c.length != 6) throw new IOException("Número de campos inválido");
-                String chunk = c[3];
-                var resultado = storage.store(chunk, c[4], c[5]);
-                if (resultado == ReplicaStorage.Resultado.QUOTA) {
-                    registar("QUOTA", chunk);
-                    return;
+                switch (c[0]) {
+                    case "STORE" -> {
+                        verificarCampos(c, 4);
+                        processarStore(c[1], c[2], c[3]);
+                    }
+                    case "FETCH" -> {
+                        verificarCampos(c, 3);
+                        enviarChunk(pedido(c[1]), c[2]);
+                    }
+                    case "DELETE" -> {
+                        verificarCampos(c, 2);
+                        if (storage.delete(c[1])) registar("REMOVIDO", c[1]);
+                    }
+                    case "MANIFESTO" -> storage.guardarManifesto(mensagem);
+                    case "MANIFESTO?" -> {
+                        verificarCampos(c, 2);
+                        String pedido = pedido(c[1]);
+                        String manifesto = storage.manifesto();
+                        if (manifesto != null) publicar(manifesto + ";" + pedido);
+                    }
+                    case "INVENTARIO?" -> {
+                        verificarCampos(c, 2);
+                        enviarInventario(pedido(c[1]));
+                    }
+                    case "POSSE?" -> {
+                        verificarCampos(c, 6);
+                        String pedido = pedido(c[1]);
+                        byte[] nonce = Base64.getDecoder().decode(c[5]);
+                        byte[] prova = storage.provar(c[2], Integer.parseInt(c[3]), Integer.parseInt(c[4]), nonce);
+                        if (prova != null) publicar("POSSE;" + id + ";" + pedido + ";" + b64(prova));
+                    }
+                    default -> throw new IOException("Pedido desconhecido");
                 }
-                registar("STORE", chunk + " " + resultado);
-                publicar("ACK;" + id + ";" + chunk + ";" + chunk);
             } catch (IOException | IllegalArgumentException e) {
-                registar("ERRO", "STORE: " + e.getMessage());
+                registar("ERRO", c[0] + ": " + e.getMessage());
             }
         }
 
+        private void processarStore(String chunk, String header, String cifra) throws IOException, InterruptedException {
+            String ack = "ACK;" + id + ";" + chunk + ";" + chunk;
+            if (ACK_ANTES_DE_GRAVAR) {
+                publicar(ack);
+                registar("ACK_ANTES_DE_GRAVAR", chunk);
+                Thread.sleep(FALHA_ACK_PAUSA_MS);
+            }
+            var resultado = storage.store(chunk, header, cifra);
+            if (resultado == ReplicaStorage.Resultado.QUOTA) {
+                registar("QUOTA", chunk);
+                return;
+            }
+            registar("STORE", chunk + " " + resultado);
+            if (!ACK_ANTES_DE_GRAVAR) publicar(ack);
+        }
+
+        private void enviarInventario(String pedido) throws IOException {
+            var chunks = storage.inventario();
+            publicar("INVENTARIO;" + id + ";" + pedido + ";" + chunks.size() + ";" + String.join(",", chunks));
+        }
+
+        private void enviarChunk(String pedido, String idChunk) throws IOException {
+            var chunk = storage.fetch(idChunk);
+            if (chunk == null) return;
+            var header = ReplicaStorage.metadados(chunk.header());
+            String versao = header.getProperty("keyVersion", "0");
+            String salt = header.getProperty("salt", "");
+            String nonce = header.getProperty("nonce", "");
+            publicar("DATA;" + id + ";" + pedido + ";" + idChunk + ";"
+                    + semSeparadores(versao, "0") + ";" + semSeparadores(salt, "") + ";"
+                    + semSeparadores(nonce, "") + ";" + b64(chunk.cifra()) + ";" + b64(chunk.header()));
+        }
+
         private synchronized void heartbeat() {
-            if (foiAutenticada && !encerrada) publicar("HB;" + id + ";" + storage.bytesUsed() + ";" + quota);
+            if (!foiAutenticada || encerrada) return;
+            long versao = 0;
+            try {
+                versao = storage.versaoManifesto();
+            } catch (IOException e) {
+                registar("ERRO", "Leitura da versão do manifesto: " + e.getMessage());
+            }
+            publicar("HB;" + id + ";" + storage.bytesUsed() + ";" + quota + ";" + versao);
         }
 
         private void publicar(String mensagem) {
@@ -267,6 +339,20 @@ public final class ReplicaService {
         } catch (IOException e) {
             System.err.println("Falha ao gravar evento " + tipo + ": " + e.getMessage());
         }
+    }
+
+    private static void verificarCampos(String[] campos, int esperados) throws IOException {
+        if (campos.length != esperados) throw new IOException("Número de campos inválido");
+    }
+
+    private static String pedido(String pedido) throws IOException {
+        if (!pedido.matches("[A-Za-z0-9_-]{1,100}")) throw new IOException("Pedido inválido");
+        return pedido;
+    }
+
+    private static String semSeparadores(String campo, String padrao) {
+        return campo.indexOf(';') < 0 && campo.indexOf('\r') < 0 && campo.indexOf('\n') < 0
+                ? campo : padrao;
     }
 
     private static String b64(byte[] bytes) {

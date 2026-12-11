@@ -28,6 +28,7 @@ public final class ChunkDispatcher implements AutoCloseable {
         final Set<String> pendentes = new HashSet<>();
         int ronda;
         long prazo;
+        boolean reparacao;
 
         Envio(String id, byte[] header, byte[] cifra) {
             this.id = id;
@@ -37,7 +38,14 @@ public final class ChunkDispatcher implements AutoCloseable {
         }
     }
 
+    private final Path pasta;
     private final Path selados;
+    private volatile Recovery recovery;
+    private volatile Reconciler reconciler;
+    private volatile Manifesto manifesto;
+    private DesafiosPosse desafios;
+    private volatile boolean manutencaoAtiva;
+    private volatile int reparacoesEmCurso;
     private final Catalog catalogo;
     private final ProgressoEnvios progresso;
     private final ReplicaRegistry registry;
@@ -53,6 +61,7 @@ public final class ChunkDispatcher implements AutoCloseable {
     private final Set<String> processados = new HashSet<>();
 
     public ChunkDispatcher(Path pasta, int porto) throws IOException {
+        this.pasta = pasta;
         selados = pasta.resolve("selados");
         catalogo = new Catalog(pasta.resolve("catalogo.txt"));
         Path ficheiroEventos = pasta.resolve("eventos-lider.txt");
@@ -64,16 +73,131 @@ public final class ChunkDispatcher implements AutoCloseable {
                 (id, mensagem) -> {
                     long recebidoMs = System.currentTimeMillis();
                     long recebidoNanos = System.nanoTime();
-                    if (!encerrado.get()) fila.execute(() -> receber(id, mensagem, recebidoMs, recebidoNanos));
+                    Recovery atual = recovery;
+                    if (atual != null && atual.onMessage(id, mensagem)) return;
+                    if (!encerrado.get()) fila.execute(() -> {
+                        try {
+                            receber(id, mensagem, recebidoMs, recebidoNanos);
+                        } catch (IOException | RuntimeException e) {
+                            eventos.registar("ERRO", "Mensagem de " + id + ": " + e);
+                        }
+                    });
                 });
     }
 
     public void iniciar() throws Exception {
+        iniciarHub();
+        iniciarDistribuicao();
+    }
+
+    void iniciarHub() throws Exception {
         hub.start();
         hub.esperarArranque();
+    }
+
+    void iniciarDistribuicao() {
         long periodo = Math.max(1, Math.min(250, Math.min(Wire.SUSPEITA_MS, Wire.ACK_TIMEOUT_MS) / 4));
         fila.scheduleWithFixedDelay(this::atualizar, Math.min(Wire.PERIODO_HB_MS, Wire.ACK_TIMEOUT_MS),
                 periodo, TimeUnit.MILLISECONDS);
+    }
+
+    void prepararManutencao() throws IOException {
+        manifesto = new Manifesto(pasta);
+        recovery = new Recovery(pasta, catalogo, registry, hub::publish, eventos, manifesto);
+        desafios = new DesafiosPosse(pasta);
+        reconciler = new Reconciler(selados, catalogo, registry, eventos, hub, this, manifesto, recovery, desafios);
+    }
+
+    void configurarSelador(SeladorChunks selador) {
+        selador.usarDesafios(desafios);
+    }
+
+    void iniciarManutencao() {
+        manutencaoAtiva = true;
+        reconciler.iniciar();
+    }
+
+    long recuperarTudo() throws IOException, InterruptedException {
+        return recovery.recuperarTudo();
+    }
+
+    Recovery.Resultado recuperar(long de, long ate) throws IOException, InterruptedException {
+        return recovery.recuperarComDiagnostico(de, ate);
+    }
+
+    void configurarR(int r) {
+        Wire.definirFatorReplicacao(r);
+        eventos.registar("CONFIG_R", Integer.toString(r));
+    }
+
+    CompletableFuture<Boolean> temEnvio(String chunk) {
+        return naFila(() -> envios.containsKey(chunk));
+    }
+
+    CompletableFuture<Void> reparar(String chunk, byte[] hdr, byte[] bin, String origem) {
+        return naFila(() -> {
+            var entrada = catalogo.obter(chunk);
+            if (entrada == null || envios.containsKey(chunk)) return null;
+            int faltam = Wire.fatorReplicacao() - copiasAtivas(entrada);
+            if (faltam <= 0) return null;
+            var envio = new Envio(chunk, hdr, bin);
+            envio.reparacao = true;
+            envio.prazo = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Wire.ACK_TIMEOUT_MS);
+            var destinos = registry.reserveAndChoose(chunk, envio.tamanho, faltam, entrada.replicas());
+            for (String id : destinos) {
+                eventos.registar("REPARACAO", chunk + ";" + origem + ";" + id);
+                if (hub.publish(Wire.topicoReplica(id), envio.mensagem)) {
+                    envio.pendentes.add(id);
+                    eventos.registar("STORE", chunk + " -> " + id);
+                } else {
+                    registry.libertar(id, envio.tamanho);
+                }
+            }
+            if (!envio.pendentes.isEmpty()) {
+                envios.put(chunk, envio);
+                reparacoesEmCurso++;
+            }
+            return null;
+        });
+    }
+
+    CompletableFuture<Void> removerExcesso(String chunk) {
+        return naFila(() -> {
+            var entrada = catalogo.obter(chunk);
+            if (entrada == null || envios.containsKey(chunk)) return null;
+            var atuais = registry.snapshot().stream()
+                    .filter(r -> r.estado() != ReplicaRegistry.Estado.MORTA && entrada.replicas().contains(r.id()))
+                    .sorted(java.util.Comparator.comparingLong(r -> r.quota() - r.usados() - r.reservados()))
+                    .toList();
+            int excesso = atuais.size() - Wire.fatorReplicacao();
+            if (excesso > 0) eventos.registar("EXCESSO", chunk + ";" + atuais.size());
+            for (var replica : atuais) {
+                if (excesso <= 0) break;
+                if (replica.estado() != ReplicaRegistry.Estado.VIVA) continue;
+                if (reconciler.apagar(chunk, replica.id())) excesso--;
+            }
+            return null;
+        });
+    }
+
+    private int copiasAtivas(Catalog.EntradaCatalogo entrada) {
+        return (int) registry.snapshot().stream()
+                .filter(r -> entrada.replicas().contains(r.id()))
+                .filter(r -> Boolean.getBoolean("tpf.falha4")
+                        ? r.estado() == ReplicaRegistry.Estado.VIVA : r.estado() != ReplicaRegistry.Estado.MORTA)
+                .count();
+    }
+
+    private <T> CompletableFuture<T> naFila(java.util.concurrent.Callable<T> tarefa) {
+        var resultado = new CompletableFuture<T>();
+        fila.execute(() -> {
+            try {
+                resultado.complete(tarefa.call());
+            } catch (Exception e) {
+                resultado.completeExceptionally(e);
+            }
+        });
+        return resultado;
     }
 
     int porto() { return hub.getPort(); }
@@ -96,11 +220,18 @@ public final class ChunkDispatcher implements AutoCloseable {
 
     private void atualizar() {
         registry.atualizarEstados(System.currentTimeMillis());
+        if (manutencaoAtiva) {
+            try {
+                reconciler.expirarPosses(System.nanoTime());
+            } catch (IOException e) {
+                eventos.registar("ERRO", "Prazo do desafio de posse: " + e);
+            }
+        }
         for (Envio envio : new ArrayList<>(envios.values())) {
             if (System.nanoTime() - envio.prazo < 0) continue;
             for (String id : envio.pendentes) registry.libertar(id, envio.tamanho);
             envio.pendentes.clear();
-            if (envio.ronda < Wire.MAX_RONDAS) enviarRonda(envio);
+            if (!envio.reparacao && envio.ronda < Wire.MAX_RONDAS) enviarRonda(envio);
             else terminar(envio);
         }
         try (var headers = Files.newDirectoryStream(selados, "*.hdr")) {
@@ -150,7 +281,11 @@ public final class ChunkDispatcher implements AutoCloseable {
 
     private void enviarRonda(Envio envio) {
         int confirmadas = catalogo.copias(envio.id).size();
-        int faltam = Wire.R - confirmadas;
+        int faltam = Wire.fatorReplicacao() - confirmadas;
+        if (faltam <= 0) {
+            terminar(envio);
+            return;
+        }
         List<String> escolhidas = registry.reserveAndChoose(envio.id, envio.tamanho, faltam, envio.tentadas);
         Set<String> tentadas = new HashSet<>(envio.tentadas);
         tentadas.addAll(escolhidas);
@@ -179,14 +314,29 @@ public final class ChunkDispatcher implements AutoCloseable {
         if (envio.pendentes.size() < faltam) subreplicado(envio.id, confirmadas);
     }
 
-    private void receber(String autenticada, String mensagem, long recebidoMs, long recebidoNanos) {
+    private void receber(String autenticada, String mensagem, long recebidoMs, long recebidoNanos) throws IOException {
         String[] c = mensagem.split(";", -1);
         switch (c[0]) {
-            case "ACK" -> receberAck(autenticada, c, recebidoNanos);
+            case "ACK" -> {
+                long revisao = catalogo.revisao();
+                receberAck(autenticada, c, recebidoNanos);
+                if (manutencaoAtiva && revisao != catalogo.revisao()) reconciler.sinalizarCatalogo();
+            }
             case "HB" -> registry.onHeartbeat(autenticada, Long.parseLong(c[2]), Long.parseLong(c[3]),
-                    recebidoMs);
-            case "INVENTARIO" -> eventos.registar("INVENTARIO", autenticada + " "
-                    + (c[2].isEmpty() ? 0 : c[2].split(",").length) + " chunks");
+                    c.length == 5 ? Long.parseLong(c[4]) : 0, recebidoMs);
+            case "RTT" -> registry.medirResposta(autenticada, Long.parseLong(c[1]));
+            case "DATA", "MANIFESTO" -> { /* Respostas sem pedido ativo. */ }
+            case "POSSE" -> {
+                if (manutencaoAtiva) reconciler.receberPosse(autenticada, c, recebidoNanos);
+            }
+            case "INVENTARIO" -> {
+                String lista = c[c.length - 1];
+                var chunks = lista.isEmpty() ? Set.<String>of() : new HashSet<>(List.of(lista.split(",")));
+                eventos.registar("INVENTARIO", autenticada + " " + chunks.size() + " chunks");
+                if (manutencaoAtiva && (c.length == 3 || "0".equals(c[2]))) {
+                    reconciler.onInventario(autenticada, chunks);
+                }
+            }
             default -> throw new IllegalArgumentException("Publicação inesperada");
         }
     }
@@ -206,7 +356,7 @@ public final class ChunkDispatcher implements AutoCloseable {
             rejeitar(id, autenticada, "sem STORE pendente dentro do prazo");
             return;
         }
-        Set<String> anteriores = catalogo.copias(id);
+        var anterior = catalogo.obter(id).estado();
         Catalog.EntradaCatalogo entrada;
         try {
             entrada = catalogo.confirmar(id, autenticada);
@@ -217,16 +367,19 @@ public final class ChunkDispatcher implements AutoCloseable {
         envio.pendentes.remove(autenticada);
         registry.confirmarReserva(autenticada, envio.tamanho);
         eventos.registar("ACK", id + " " + autenticada);
-        if (anteriores.size() < Wire.quorum() && entrada.estado() == Catalog.Estado.DURAVEL)
+        if (anterior != Catalog.Estado.DURAVEL && entrada.estado() == Catalog.Estado.DURAVEL)
             eventos.registar("DURAVEL", id);
-        if (!entrada.subreplicado()) terminar(envio);
+        if (envio.reparacao ? envio.pendentes.isEmpty() : !entrada.subreplicado()) terminar(envio);
     }
 
     private void terminar(Envio envio) {
+        for (String id : envio.pendentes) registry.libertar(id, envio.tamanho);
+        envio.pendentes.clear();
         envios.remove(envio.id);
+        if (envio.reparacao) reparacoesEmCurso--;
         processados.add(envio.id);
         int copias = catalogo.copias(envio.id).size();
-        if (copias < Wire.R) subreplicado(envio.id, copias);
+        if (copias < Wire.fatorReplicacao()) subreplicado(envio.id, copias);
     }
 
     private void subreplicado(String id, int copias) {
@@ -242,23 +395,33 @@ public final class ChunkDispatcher implements AutoCloseable {
         Map<String, Integer> porReplica = new HashMap<>();
         long duraveis = 0;
         long subreplicados = 0;
+        long completos = 0;
+        long emExcesso = 0;
+        int alvo = Wire.fatorReplicacao();
         for (Catalog.EntradaCatalogo chunk : chunks) {
             if (chunk.estado() == Catalog.Estado.DURAVEL) duraveis++;
-            if (chunk.subreplicado()) subreplicados++;
+            int ativas = copiasAtivas(chunk);
+            if (ativas < alvo) subreplicados++;
+            else if (ativas == alvo) completos++;
+            else emExcesso++;
             chunk.replicas().forEach(id -> porReplica.merge(id, 1, Integer::sum));
         }
         StringBuilder texto = new StringBuilder("Chunks SELADO: ").append(chunks.size() - duraveis)
-                .append(" · DURAVEL: ").append(duraveis).append(" · subreplicados: ").append(subreplicados);
+                .append(" · DURAVEL: ").append(duraveis).append(" · subreplicados: ").append(subreplicados)
+                .append(" · exatamente R: ").append(completos).append(" · mais de R: ").append(emExcesso)
+                .append(" · R: ").append(alvo).append(" · reparações: ").append(reparacoesEmCurso)
+                .append(" · manifesto: ").append(manifesto == null ? 0 : manifesto.versao());
         for (ReplicaRegistry.Situacao replica : registry.snapshot()) {
             texto.append("\n").append(replica.id()).append(" · ").append(replica.estado())
                     .append(" · ").append(replica.usados()).append("/").append(replica.quota())
-                    .append(" B · ").append(porReplica.getOrDefault(replica.id(), 0)).append(" chunks");
+                    .append(" B · manifesto ").append(replica.versaoManifesto()).append(" · ").append(porReplica.getOrDefault(replica.id(), 0)).append(" chunks");
         }
         return texto.toString();
     }
 
     @Override public void close() {
         if (!encerrado.compareAndSet(false, true)) return;
+        if (reconciler != null) reconciler.close();
         try {
             hub.stop(1_000);
         } catch (InterruptedException e) {

@@ -17,12 +17,16 @@ final class EscritaAtomica {
     private EscritaAtomica() { }
 
     static void gravar(Path destino, String texto) throws IOException {
+        gravar(destino, texto.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static void gravar(Path destino, byte[] dados) throws IOException {
         Path pasta = destino.toAbsolutePath().getParent();
         Files.createDirectories(pasta);
         Path temporario = Files.createTempFile(pasta, "." + destino.getFileName() + "-", ".tmp");
         try {
             try (FileChannel ficheiro = FileChannel.open(temporario, StandardOpenOption.WRITE)) {
-                ByteBuffer bytes = StandardCharsets.UTF_8.encode(texto);
+                ByteBuffer bytes = ByteBuffer.wrap(dados);
                 while (bytes.hasRemaining()) ficheiro.write(bytes);
                 ficheiro.force(true);
             }

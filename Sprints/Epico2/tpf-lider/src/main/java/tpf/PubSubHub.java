@@ -33,6 +33,7 @@ public final class PubSubHub extends WebSocketServer {
         String id;
         String chave;
         String token;
+        long ultimoPing;
         String nonce;
         final Set<String> subscricoes = new HashSet<>();
     }
@@ -220,19 +221,52 @@ public final class PubSubHub extends WebSocketServer {
         switch (dados[0]) {
             case "ACK" -> receberNoLider.accept(s.id, c[2]);
             case "HB" -> {
-                if (dados.length != 4 || !s.id.equals(dados[1])) throw new SecurityException("HB inválido");
-                if (Long.parseLong(dados[2]) < 0 || Long.parseLong(dados[3]) < 0) throw new IllegalArgumentException("HB inválido");
+                if ((dados.length != 4 && dados.length != 5) || !s.id.equals(dados[1]))
+                    throw new SecurityException("HB inválido");
+                for (int i = 2; i < dados.length; i++) {
+                    if (Long.parseLong(dados[i]) < 0) throw new IllegalArgumentException("HB inválido");
+                }
                 receberNoLider.accept(s.id, c[2]);
+                if (dados.length == 5) medirLatencia(conn, s);
             }
             case "INVENTARIO" -> {
-                if (dados.length != 3 || !s.id.equals(dados[1])) throw new SecurityException("Inventário inválido");
-                String[] ids = dados[2].isEmpty() ? new String[0] : dados[2].split(",", -1);
+                if ((dados.length != 3 && dados.length != 5) || !s.id.equals(dados[1]))
+                    throw new SecurityException("Inventário inválido");
+                String lista = dados[dados.length - 1];
+                String[] ids = lista.isEmpty() ? new String[0] : lista.split(",", -1);
+                if (dados.length == 5 && Integer.parseInt(dados[3]) != ids.length)
+                    throw new IllegalArgumentException("Contagem do inventário inválida");
                 for (String id : ids) {
                     if (!Wire.idChunkValido(id)) throw new IllegalArgumentException("Chunk inválido");
                 }
                 receberNoLider.accept(s.id, c[2]);
             }
+            case "DATA", "POSSE" -> {
+                if (dados.length < 2 || !s.id.equals(dados[1]))
+                    throw new SecurityException("Identidade da réplica inválida");
+                receberNoLider.accept(s.id, c[2]);
+            }
+            case "MANIFESTO" -> receberNoLider.accept(s.id, c[2]);
             default -> throw new IllegalArgumentException("Publicação desconhecida");
+        }
+    }
+
+    private void medirLatencia(WebSocket conn, Sessao sessao) {
+        sessao.ultimoPing = System.nanoTime();
+        var dados = java.nio.ByteBuffer.allocate(Long.BYTES).putLong(sessao.ultimoPing);
+        dados.flip();
+        var ping = new org.java_websocket.framing.PingFrame();
+        ping.setPayload(dados);
+        conn.sendFrame(ping);
+    }
+
+    @Override public synchronized void onWebsocketPong(WebSocket conn, org.java_websocket.framing.Framedata pong) {
+        Sessao sessao = sessoes.get(conn);
+        var dados = pong.getPayloadData().asReadOnlyBuffer();
+        if (sessao != null && sessao.estado == EstadoLigacao.AUTENTICADA
+                && dados.remaining() == Long.BYTES && dados.getLong() == sessao.ultimoPing) {
+            long millis = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - sessao.ultimoPing);
+            receberNoLider.accept(sessao.id, "RTT;" + millis);
         }
     }
 

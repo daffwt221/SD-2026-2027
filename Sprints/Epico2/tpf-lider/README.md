@@ -1,6 +1,6 @@
-# Sprint E2-03 — Comunicação líder–réplicas e escrita replicada
+# Arquivo replicado do Discord — E2-03 e E2-04
 
-O líder do arquivo Discord sela os registos em chunks cifrados e distribui-os por réplicas voluntárias ligadas ao hub WebSocket. O [enunciado do sprint](https://github.com/cunhaestgv/SD-2026-2027/issues/22) define o protocolo e as experiências. Os comandos `/config` e `/recuperar` mantêm as respostas provisórias de E2-02.
+O líder do arquivo Discord sela os registos em chunks cifrados e distribui-os por réplicas voluntárias ligadas ao hub WebSocket. O [enunciado do sprint](https://github.com/cunhaestgv/SD-2026-2027/issues/22) define o protocolo e as experiências. O E2-04 acrescenta manutenção da replicação e recuperação.
 
 ## Arranque
 
@@ -115,3 +115,113 @@ Medição local sobre 10 000 chunks. Cada valor indica a percentagem de primeira
 6. **Peso.** Com α=1 a probabilidade da primeira escolha é proporcional ao espaço livre. α=2 privilegia mais as quotas grandes. Com α=0 todos os candidatos elegíveis têm o mesmo peso e o espaço livre continua a determinar quem passa o filtro de margem.
 7. **ACK após persistência.** Se fosse enviado antes da gravação, uma paragem podia deixar o líder a contar uma cópia incompleta. Sincronizar e mover atomicamente cada ficheiro, com o cabeçalho por último, preserva a correspondência entre o ACK e um par completo.
 8. **Identidade do ACK.** Qualquer cliente pode escolher o texto que coloca no campo ID. O líder associa o ACK à ligação que demonstrou posse da chave e verifica que essa réplica tinha um STORE pendente para o chunk.
+
+## E2-04 — Manutenção e recuperação
+
+O líder usa uma tarefa periódica para repor as cópias em falta e remover excedentes. Uma réplica suspeita continua a contar para R. Uma réplica morta deixa de contar até voltar a ligar-se. Uma reparação usa o par em `selados/` ou pede-o a uma réplica com `FETCH`. O `ACK` da reparação entra pelo mesmo caminho de validação da escrita inicial. O líder pode pedir inventários, testar a posse de intervalos de bytes e descartar cópias ausentes ou inválidas.
+
+O manifesto viaja cifrado, com uma versão crescente. O conteúdo cifrado inclui a versão e o catálogo em UTF-8 no mesmo formato de `catalogo.txt`. O texto do catálogo é antecedido pelo marcador ASCII `TPF-MANIFESTO-1` e pela versão em oito bytes big-endian. A versão interna autenticada tem de coincidir com a versão anunciada. O líder publica quando o catálogo muda e volta a publicar ao fim de 30 segundos, por omissão. O intervalo reenvia o catálogo mesmo sem novas escritas, com um custo limitado quando o sistema está parado. Uma réplica guarda a mensagem inteira em `manifesto.bin` e só aceita uma versão superior à que já tem.
+
+Na recuperação parcial, `/recuperar de:<LSN> ate:<LSN>` lê das réplicas e verifica o hash antes da autenticação AES-GCM. Se uma cópia falhar, tenta outra e indica as lacunas. As respostas Discord são efémeras e podem incluir um anexo. Na recuperação total, o líder arranca com `master.key` e `replicas.txt`, recolhe manifestos e usa o de versão mais alta que autentica. Cruza inventários, descarrega as cópias verificadas e reconstrói o log e o catálogo. A versão seguinte excede a versão recuperada. Para chunks posteriores ao manifesto, a recuperação total normal verifica as cópias devolvidas por `FETCH` de pelo menos W réplicas distintas antes de os integrar. Isto pode preservar um chunk cujo último ACK se perdeu. Um inventário por si só é insuficiente.
+
+### Mensagens e parâmetros
+
+As réplicas anunciam a versão do manifesto num quinto campo de `HB`. Um `INVENTARIO` espontâneo tem pedido `0`; as respostas a pedidos repetem o identificador gerado pelo líder. Em `DATA`, o último campo opcional transporta o cabeçalho original em Base64. Assim, o líder pode preservar os metadados ao reparar o chunk. Uma resposta a `MANIFESTO?` pode incluir o pedido como campo final; a versão autenticada fica dentro da cifra. O restante formato segue o [enunciado E2-04](https://github.com/cunhaestgv/SD-2026-2027/issues/23).
+
+| Propriedade JVM | Valor por omissão |
+| --- | ---: |
+| `tpf.reconciliacao` | 5 000 ms |
+| `tpf.manifesto` | 30 000 ms |
+| `tpf.esperaManifesto` | 10 000 ms |
+| `tpf.reparacoes` | 20 chunks por ronda |
+| `tpf.desafios` | 8 desafios por chunk |
+| `tpf.desafioBytes` | Até 1 024 bytes por desafio |
+
+Em execução, `/config r n:<n>` altera R. `/estado` mostra os chunks abaixo de R, iguais a R e acima de R, o número de reparações em curso e as versões do manifesto.
+
+### Concorrência
+
+A fila do `ChunkDispatcher` ordena os ACKs, os heartbeats, as alterações por inventário, as reservas e os prazos. O reconciliador usa um executor próprio para poder ler ficheiros ou aguardar `FETCH`; delega o início de uma reparação e a eliminação do excesso à fila, onde se valida de novo o estado. As leituras do catálogo recebem snapshots imutáveis e cada alteração persiste sob o monitor do catálogo, pelo que uma confirmação parcial nunca aparece num snapshot. O `ReplicaRegistry` também usa um monitor para atualizar estados e escolher e reservar destinos. O RTT usado na recuperação vem de Ping/Pong WebSocket enviados após os heartbeats. Os desafios persistem os nonces usados antes de publicar o pedido. A recuperação total precede o arranque da selagem e dos comandos Discord.
+
+### Questões de reflexão E2-04
+
+1. **Porque é o catálogo essencial para recuperar os dados?** Os chunks cifrados isolados não indicam quais os intervalos de LSN que representam, a ordem lógica nem quais as cópias confirmadas. O catálogo associa cada chunk ao intervalo de registos, às réplicas e ao estado de durabilidade. O manifesto permite reconstruir esse catálogo após a perda do disco do líder.
+
+2. **O que acontece quando A regressa com um manifesto antigo?** O líder não deve substituir o estado recuperado por uma versão anterior. Escolhe o manifesto autenticado de versão mais alta; depois usa os inventários para reconciliar as cópias e remover excedentes. A autenticação AES-GCM impede que uma réplica sem a master key fabrique um manifesto válido.
+
+3. **O que sabe uma réplica sobre o manifesto que armazena?** Conhece a mensagem cifrada, a versão anunciada e os bytes necessários para a devolver. Não consegue ler os intervalos LSN, as relações entre chunks e réplicas ou os registos, porque não possui a master key. É o princípio zero-knowledge aplicado ao armazenamento.
+
+4. **Porque calcular chunkId sobre o texto cifrado?** O identificador permite verificar diretamente a integridade dos bytes armazenados sem expor informação sobre o conteúdo original. Com a Falha 2, o ID é calculado sobre o texto em claro, deixando de corresponder ao SHA-256 da cifra e causando a rejeição do chunk.
+
+5. **Onde se constrói o AAD e como se verifica a recuperação?** O método ChunkCrypto.aad() constrói os dados autenticados da cifra, incluindo o prefixo do protocolo, a versão, o salt e o nonce. ChunkCrypto.open() verifica primeiro o hash do conteúdo cifrado e depois a autenticação AES-GCM. Recovery escolhe o manifesto de maior versão que consiga autenticar.
+
+6. **Como evitar inconsistências entre o reconciliador e os ACK?** Uma leitura durante uma atualização não deve observar um catálogo parcialmente alterado. O Catalog sincroniza as suas operações e devolve entradas imutáveis. O ChunkDispatcher processa ACK e decisões de envio numa fila própria; o reconciliador delega operações de reparação nessa fila, voltando a verificar as condições antes de agir.
+
+7. **Porque continuam a contar as réplicas SUSPEITA?** Uma réplica SUSPEITA pode estar apenas temporariamente sem comunicar. Contá-la evita reparações prematuras e tráfego adicional. Com a Falha 4, apenas as réplicas VIVA contam, podendo surgir uma sub-replicação aparente antes de a réplica estar MORTA.
+
+8. **Que registos se perderam quando o líder falhou?** No ensaio principal 11(e), o líder terminou no LSN 135 e foram recuperados 94 registos duráveis. Os restantes 41 não tinham sido selados e confirmados como duráveis. Na variante com manifesto antigo, recuperaram-se 96 registos duráveis e perderam-se 39 não selados. Não se observaram perdas de registos classificados como duráveis nesses ensaios.
+
+9. **Porque pré-calcular desafios de posse e não os reutilizar?** O líder prepara previamente o resultado esperado para intervalos específicos dos bytes cifrados, sem precisar de confiar na réplica durante a verificação. Cada desafio usa um nonce próprio. Reutilizá-lo permitiria que uma réplica guardasse uma resposta antiga e a repetisse sem demonstrar que ainda possui os bytes.
+
+10. **Que problema surge com vários candidatos a líder?** Passa a existir o risco de dois líderes aceitarem escritas concorrentes, publicarem catálogos divergentes ou atribuírem os mesmos LSN a registos diferentes. A master key partilhada não resolve a eleição nem a consistência. Seriam necessários mecanismos adicionais de liderança, coordenação e consenso, fora do âmbito deste projeto.
+### Teste numa call, sem VPN ou portas no router
+
+Corram o líder e quatro processos de réplica no mesmo PC, com a call em partilha de ecrã. Usem os comandos de arranque acima, o endereço `ws://localhost:8765` e IDs `a`, `b`, `c` e `d`. Executem `/estado`, depois `/rajada n:50 intervaloms:0`. Quando um chunk tiver três confirmações, parem uma réplica que o recebeu. Sigam `ESTADO`, `SUBREPLICADO`, `REPARACAO` e `ACK` em `eventos-lider.txt`. Ao voltar a arrancar essa réplica com o mesmo ID e pasta, sigam `INVENTARIO` e, se existir excesso, `REMOVIDO`. A simulação usa falhas de processo, com armazenamento físico no mesmo computador.
+
+A partir de `Sprints/Epico2`, depois de preparar o classpath como na secção **Ensaios**:
+
+```powershell
+java -cp $cp tpf.RecoveryCheck
+'atraso','lacuna','posterior','falha5' | ForEach-Object { java -cp $cp tpf.RecoveryCheck $_ }
+java -cp $cp tpf.E204Check
+java -cp $cp tpf.ArquivoCheckTest
+java -cp $cp tpf.ArquivoCheck "ensaio/lider" "ensaio/a/dados-a" "ensaio/b/dados-b" "ensaio/c/dados-c" --referencia "ensaio/referencia"
+```
+
+O `ArquivoCheck` lê as pastas existentes. Pode receber um `falhas.txt` posicional com linhas `id;instante-ISO`, `--quotas <ficheiro>` com linhas `id;bytes` e `--r <n>` para o objetivo de replicação. Para avaliar perdas, guardem uma pasta de referência com o `registos.log`, `eventos-lider.txt` e, se disponível, `catalogo.txt` anteriores à perda do líder. Sem referência, o relatório indica quando o cálculo carece de dados.
+
+No ensaio local E204Check com quatro processos WebSocket, o novo líder recuperou os cinco LSN duráveis e retomou a escrita no LSN 6. O ArquivoCheck mediu um chunk com as três cópias esperadas, zero LSN duráveis perdidos e zero ficheiros com texto em claro. Esta execução foi em localhost e sem um bot ligado ao Discord.
+
+### Experiências e falhas injetadas
+
+Usem exclusivamente pastas de ensaio. As propriedades são lidas na JVM do líder, exceto a falha 3, que se liga na réplica escolhida. É preciso repetir os ensaios do enunciado para produzir as medições nas vossas condições.
+
+| Falha | Propriedade | O que muda no ensaio |
+| --- | --- | --- |
+| 1 | `-Dtpf.falha1=true` | O líder deixa de reservar espaço na seleção. |
+| 2 | `-Dtpf.falha2=true` | O ID passa a ser o hash do texto em claro, pelo que a verificação normal da cifra falha. |
+| 3 | `-Dtpf.falha.ackAntesDeGravar=true` | A réplica emite ACK e pausa antes da escrita. Podem pará-la ao observar `ACK_ANTES_DE_GRAVAR`. |
+| 4 | `-Dtpf.falha4=true` | O reconciliador passa a contar só as réplicas vivas. |
+| 5 | `-Dtpf.falha5=true` | A recuperação usa o primeiro manifesto que autentica. |
+| 6 | `-Dtpf.falha6=true` | A selagem usa um nonce de zeros. O salt continua a derivar uma chave por chunk. |
+
+O valor de referência para a janela de escrita antes de confirmação é cerca de 9 s, pela soma dos 5 s de selagem e dos primeiros 4 s à espera de ACK. Rondas adicionais ou falta de destinos podem alargá-la. Usem os eventos `REGISTO`, `SELADO` e `DURAVEL` para medir a janela real.
+
+#### Resultados medidos em localhost (sem Discord)
+
+Os ensaios abaixo foram executados com o hub WebSocket e processos de réplica reais na mesma máquina, usando pastas temporárias independentes. Não representam medições através dos comandos Discord.
+
+| Ensaio | Resultado observado em localhost | Limitações |
+| --- | --- | --- |
+| 11(a) | Recuperados 90 LSN duráveis; 5 LSN nunca selados não recuperados; manifesto antigo v3 ignorado perante v12; excesso de réplicas removido; zero perdas duráveis. | Recuperação ensaiada localmente, sem Discord. |
+| 11(b) | Rajadas de 400 registos a 50 ms, com α=0, 1 e 2; 5 chunks duráveis por execução. Desvio-padrão de ocupação: 1,58 pp; 0,47 pp; 1,44 pp, respetivamente. | α=1 foi o mais equilibrado nesta amostra, não sendo uma conclusão universal. |
+| 11(c) | Rajada de 300 registos a 100 ms; falhas sucessivas de A, B e C durante a escrita. Deteção e reparação totais: 1,750 s; 1,955 s; 2,186 s. Sete chunks duráveis, com R=3 no final e sem perdas duráveis. | Tempos obtidos pela condição de convergência do ensaio; não equivalem necessariamente ao instante do último ACK. |
+| 11(d) | Transições R=3→2→3→4→3 num cenário de um chunk: 0,409 s, 0,447 s, 0,442 s e 0,369 s. Noutro cenário, E recebeu 6 de 10 chunks (60%). | Transições de R e entrada de E foram verificadas em cenários separados. |
+| 11(e) | Processo do líder terminado abruptamente no LSN 135. Cenário principal: 94 LSN duráveis recuperados, 41 nunca selados. Variante: manifesto antigo v7 em A, escolhida versão v23; 96 LSN duráveis recuperados, 39 nunca selados. Zero perdas duráveis. | Recuperação a partir de master.key e replicas.txt com réplicas em execução; sem Discord. |
+| 11(f) | 200/200 registos recuperados e log idêntico por SHA-256. Corrupção em B e troca em C rejeitadas com eventos INTEGRIDADE. Três cópias eliminadas em D repostas. Auditoria final: 40/40 cópias válidas, 10 chunks duráveis e R=4. | O controlador inicial de reparação falhou por um critério de contagem demasiado restritivo; o critério foi corrigido e compilado, e a auditoria independente passou. A nova versão do controlador ainda não foi executada de ponta a ponta. |
+| Falhas 1–6 | Seis mecanismos validados: reservas, hash da cifra, ACK prematuro, contagem de réplicas suspeitas, seleção de manifesto e nonce fixo. | Testes de comportamento específicos; não constituem seis ensaios distribuídos completos de perdas e reparações. |
+
+#### Validação das seis falhas
+
+- **Falha 1:** reserva normal impede uma segunda escolha de 80 bytes; com a flag, a segunda escolha é aceite sem reserva.
+- **Falha 2:** o ID calculado sobre o texto em claro é rejeitado na leitura por hash inválido.
+- **Falha 3:** a réplica envia ACK antes da escrita; foi interrompida durante a pausa, deixando a cópia física ausente.
+- **Falha 4:** uma réplica SUSPEITA é contada normalmente, mas excluída com a flag (3 para 2 cópias).
+- **Falha 5:** o teste normal recuperou o manifesto mais recente; com a flag, foi aceite o primeiro manifesto autenticado e perdeu-se um registo recuperável no cenário simulado.
+- **Falha 6:** o nonce passou a 12 bytes a zero; salts distintos e leitura autenticada confirmados.
+
+Os testes 1, 2, 4 e 6 foram verificações isoladas de componentes. A falha 3 utilizou processos WebSocket reais. A falha 5 foi verificada com o simulador de respostas RecoveryCheck. Não foram efetuadas medições completas de perda e reposição para cada flag.
+
+As medições com os comandos `/rajada`, `/estado` e `/recuperar` através do bot Discord permanecem por realizar. Os resultados acima não devem ser apresentados como obtidos no Discord.
+
+Os ficheiros de ensaio `E204Ensaio11a`, `E204Ensaio11b`, `E204Ensaio11cCompleto`, `E204Ensaio11d`, `E204Ensaio11e`, `E204Ensaio11eManifesto` e `E204Ensaio11f*` permitem consultar e repetir os cenários correspondentes, respeitando as limitações indicadas.
