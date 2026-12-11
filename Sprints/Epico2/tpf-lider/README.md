@@ -143,6 +143,27 @@ Em execução, `/config r n:<n>` altera R. `/estado` mostra os chunks abaixo de 
 
 A fila do `ChunkDispatcher` ordena os ACKs, os heartbeats, as alterações por inventário, as reservas e os prazos. O reconciliador usa um executor próprio para poder ler ficheiros ou aguardar `FETCH`; delega o início de uma reparação e a eliminação do excesso à fila, onde se valida de novo o estado. As leituras do catálogo recebem snapshots imutáveis e cada alteração persiste sob o monitor do catálogo, pelo que uma confirmação parcial nunca aparece num snapshot. O `ReplicaRegistry` também usa um monitor para atualizar estados e escolher e reservar destinos. O RTT usado na recuperação vem de Ping/Pong WebSocket enviados após os heartbeats. Os desafios persistem os nonces usados antes de publicar o pedido. A recuperação total precede o arranque da selagem e dos comandos Discord.
 
+### Questões de reflexão E2-04
+
+1. **Porque é o catálogo essencial para recuperar os dados?** Os chunks cifrados isolados não indicam quais os intervalos de LSN que representam, a ordem lógica nem quais as cópias confirmadas. O catálogo associa cada chunk ao intervalo de registos, às réplicas e ao estado de durabilidade. O manifesto permite reconstruir esse catálogo após a perda do disco do líder.
+
+2. **O que acontece quando A regressa com um manifesto antigo?** O líder não deve substituir o estado recuperado por uma versão anterior. Escolhe o manifesto autenticado de versão mais alta; depois usa os inventários para reconciliar as cópias e remover excedentes. A autenticação AES-GCM impede que uma réplica sem a master key fabrique um manifesto válido.
+
+3. **O que sabe uma réplica sobre o manifesto que armazena?** Conhece a mensagem cifrada, a versão anunciada e os bytes necessários para a devolver. Não consegue ler os intervalos LSN, as relações entre chunks e réplicas ou os registos, porque não possui a master key. É o princípio zero-knowledge aplicado ao armazenamento.
+
+4. **Porque calcular chunkId sobre o texto cifrado?** O identificador permite verificar diretamente a integridade dos bytes armazenados sem expor informação sobre o conteúdo original. Com a Falha 2, o ID é calculado sobre o texto em claro, deixando de corresponder ao SHA-256 da cifra e causando a rejeição do chunk.
+
+5. **Onde se constrói o AAD e como se verifica a recuperação?** O método ChunkCrypto.aad() constrói os dados autenticados da cifra, incluindo o prefixo do protocolo, a versão, o salt e o nonce. ChunkCrypto.open() verifica primeiro o hash do conteúdo cifrado e depois a autenticação AES-GCM. Recovery escolhe o manifesto de maior versão que consiga autenticar.
+
+6. **Como evitar inconsistências entre o reconciliador e os ACK?** Uma leitura durante uma atualização não deve observar um catálogo parcialmente alterado. O Catalog sincroniza as suas operações e devolve entradas imutáveis. O ChunkDispatcher processa ACK e decisões de envio numa fila própria; o reconciliador delega operações de reparação nessa fila, voltando a verificar as condições antes de agir.
+
+7. **Porque continuam a contar as réplicas SUSPEITA?** Uma réplica SUSPEITA pode estar apenas temporariamente sem comunicar. Contá-la evita reparações prematuras e tráfego adicional. Com a Falha 4, apenas as réplicas VIVA contam, podendo surgir uma sub-replicação aparente antes de a réplica estar MORTA.
+
+8. **Que registos se perderam quando o líder falhou?** No ensaio principal 11(e), o líder terminou no LSN 135 e foram recuperados 94 registos duráveis. Os restantes 41 não tinham sido selados e confirmados como duráveis. Na variante com manifesto antigo, recuperaram-se 96 registos duráveis e perderam-se 39 não selados. Não se observaram perdas de registos classificados como duráveis nesses ensaios.
+
+9. **Porque pré-calcular desafios de posse e não os reutilizar?** O líder prepara previamente o resultado esperado para intervalos específicos dos bytes cifrados, sem precisar de confiar na réplica durante a verificação. Cada desafio usa um nonce próprio. Reutilizá-lo permitiria que uma réplica guardasse uma resposta antiga e a repetisse sem demonstrar que ainda possui os bytes.
+
+10. **Que problema surge com vários candidatos a líder?** Passa a existir o risco de dois líderes aceitarem escritas concorrentes, publicarem catálogos divergentes ou atribuírem os mesmos LSN a registos diferentes. A master key partilhada não resolve a eleição nem a consistência. Seriam necessários mecanismos adicionais de liderança, coordenação e consenso, fora do âmbito deste projeto.
 ### Teste numa call, sem VPN ou portas no router
 
 Corram o líder e quatro processos de réplica no mesmo PC, com a call em partilha de ecrã. Usem os comandos de arranque acima, o endereço `ws://localhost:8765` e IDs `a`, `b`, `c` e `d`. Executem `/estado`, depois `/rajada n:50 intervaloms:0`. Quando um chunk tiver três confirmações, parem uma réplica que o recebeu. Sigam `ESTADO`, `SUBREPLICADO`, `REPARACAO` e `ACK` em `eventos-lider.txt`. Ao voltar a arrancar essa réplica com o mesmo ID e pasta, sigam `INVENTARIO` e, se existir excesso, `REMOVIDO`. A simulação usa falhas de processo, com armazenamento físico no mesmo computador.
